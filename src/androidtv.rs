@@ -163,6 +163,11 @@ impl Config {
             if !TCL {
                 return Err(error("Picture companion is TCL-only"));
             }
+            if companion.wake_screen && self.cast_wake.is_some() {
+                return Err(error(
+                    "Choose one TCL screen wake method: companion or Cast",
+                ));
+            }
             companion.validate()?;
         }
         if TCL {
@@ -238,7 +243,8 @@ impl Config {
             self.connect
                 .unwrap_or(SocketAddr::new(self.host, self.port)),
             deadline,
-        )?;
+        )
+        .map_err(ConnectError)?;
         let mut remote = Remote {
             _lease: lease,
             expected_model: self.model.as_deref().unwrap_or("DIGI R2A"),
@@ -257,6 +263,21 @@ impl Config {
         };
         remote.until(|r| r.active && r.status.is_some())?;
         Ok(remote)
+    }
+}
+
+#[derive(Debug)]
+struct ConnectError(Box<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
     }
 }
 impl Remote<'_> {
@@ -403,14 +424,23 @@ impl Remote<'_> {
     /// negotiated initial IME/volume reports before issuing any on-state control.
     /// These are session-local signals, never cached across connections.
     fn prepare_control<const TCL: bool>(&mut self, operation_deadline: Instant) -> Result<()> {
+        self.prepare_control_until::<TCL>(operation_deadline, None)
+    }
+    fn prepare_control_until<const TCL: bool>(
+        &mut self,
+        operation_deadline: Instant,
+        requested_power: Option<bool>,
+    ) -> Result<()> {
         if !TCL || !self.status.as_ref().is_some_and(|s| s.power) {
             return Ok(());
         }
         let deadline = operation_deadline.min(Instant::now() + Duration::from_secs(1));
         self.stream.sock.set_deadline(deadline);
         let ready = self.until(|r| {
-            (r.features & 4 == 0 || r.ime_context_seen)
-                && (r.features & 64 == 0 || r.status.as_ref().is_some_and(|s| s.volume.is_some()))
+            requested_power.is_some_and(|power| r.status.as_ref().is_some_and(|s| s.power == power))
+                || ((r.features & 4 == 0 || r.ime_context_seen)
+                    && (r.features & 64 == 0
+                        || r.status.as_ref().is_some_and(|s| s.volume.is_some())))
         });
         self.stream.sock.set_deadline(operation_deadline);
         ready.map_err(|_| error("TCL input readiness was not confirmed; no control sent"))
@@ -641,6 +671,26 @@ impl<const TCL: bool> RemoteManager<TCL> {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect())
+    }
+    pub(crate) fn companion_configured(&self) -> bool {
+        self.config.companion.is_some()
+    }
+    pub(crate) fn power_attempt_pending(&self) -> bool {
+        self.shutdown_guard
+            .as_ref()
+            .is_some_and(|guard| guard.memory.attempt.is_some())
+    }
+    pub(crate) fn standby_for_cold_start(&self) -> Result<bool> {
+        if self.power_attempt_pending() {
+            return Ok(false);
+        }
+        power::standby(self)
+    }
+    pub(crate) fn routine_ready(&self, require_companion: bool) -> Result<bool> {
+        let status = self.status()?;
+        // A cold TV can report remote power before its boot services accept
+        // controls. Opted-in routines wait for the authenticated companion too.
+        Ok(!require_companion || status.picture.is_some())
     }
     pub fn status(&self) -> Result<Status> {
         let deadline = Instant::now() + Duration::from_secs(self.config.timeout_seconds);
@@ -1190,6 +1240,7 @@ mod tests {
         Voice(&'static [u8]),
         UnsupportedVoice,
         ReadyKey(bool),
+        OffBeforeReady,
     }
     fn server_control(
         on: bool,
@@ -1234,7 +1285,10 @@ mod tests {
                     TestControl::Launch(_) | TestControl::Activity(_, _) | TestControl::Text(_),
                 ) => 35 | 512 | 4,
                 Some(
-                    TestControl::Voice(_) | TestControl::Details(_) | TestControl::ReadyKey(_),
+                    TestControl::Voice(_)
+                    | TestControl::Details(_)
+                    | TestControl::ReadyKey(_)
+                    | TestControl::OffBeforeReady,
                 ) => 35 | 512 | 4 | 64 | 8,
                 _ => 35,
             };
@@ -1280,6 +1334,17 @@ mod tests {
                 pb::integer(1, 1, &mut start);
             }
             pb::write(&mut stream, 40, &start)?;
+            if matches!(command, Some(TestControl::OffBeforeReady)) {
+                pb::write(&mut stream, 40, &[])?;
+                let failure = pb::read(&mut stream).expect_err("standby must not send a power key");
+                assert!(failure.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    )
+                }));
+                return Ok(());
+            }
             if features & 64 != 0 && !matches!(command, Some(TestControl::Details(_))) {
                 let mut volume = Vec::new();
                 pb::integer(6, 100, &mut volume);
@@ -1655,6 +1720,124 @@ mod tests {
         assert_eq!(result["command_sent"], true);
         assert_eq!(result["phase"], "verify");
         worker.join().expect("server")?;
+        Ok(())
+    }
+    #[test]
+    fn tcl_shutdown_skips_toggle_if_standby_arrives_during_input_readiness() -> Result<()> {
+        let temp = support::Directory::new()?;
+        let (address, worker, pin) = server_control(
+            true,
+            Some(TestControl::OffBeforeReady),
+            "Smart TV",
+            "TCL",
+            true,
+            true,
+        )?;
+        let path = tcl_config(&temp, address, pin)?;
+        let result = TclManager::open(&path)?.apply(false)?;
+        assert_eq!(result["verified"], true);
+        assert_eq!(result["command_sent"], false);
+        assert_eq!(result["status"]["power"], false);
+        assert!(!path.with_extension("power.state.json").exists());
+        worker.join().expect("server")?;
+        Ok(())
+    }
+
+    #[test]
+    fn tcl_shutdown_recovers_a_precontrol_disconnect_and_sends_one_key() -> Result<()> {
+        use std::net::{Shutdown, TcpStream};
+        let temp = support::Directory::new()?;
+        let (backend, worker, pin) = server_as(true, Some(26), "Smart TV", "TCL", true, true)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let proxy = std::thread::spawn(move || -> Result<()> {
+            // The first TLS connection closes before identity or any control.
+            drop(listener.accept()?.0);
+            let (mut client, _) = listener.accept()?;
+            let mut server = TcpStream::connect(backend)?;
+            let mut client_read = client.try_clone()?;
+            let mut server_write = server.try_clone()?;
+            let upload = std::thread::spawn(move || -> std::io::Result<()> {
+                std::io::copy(&mut client_read, &mut server_write)?;
+                server_write.shutdown(Shutdown::Write)
+            });
+            std::io::copy(&mut server, &mut client)?;
+            client.shutdown(Shutdown::Write)?;
+            upload.join().expect("upload")?;
+            listener.set_nonblocking(true)?;
+            assert!(listener.accept().is_err(), "no extra power connection");
+            Ok(())
+        });
+        let path = tcl_config(&temp, address, pin)?;
+        let mut manager = TclManager::open(&path)?;
+        let result = manager.apply(false)?;
+        assert_eq!(result["verified"], true);
+        assert_eq!(result["command_sent"], true);
+        assert_eq!(result["wake_packet_sent"], false);
+        worker.join().expect("server")?;
+        proxy.join().expect("proxy")?;
+        let memory: ShutdownMemory =
+            serde_json::from_slice(&std::fs::read(path.with_extension("power.state.json"))?)?;
+        assert!(memory.attempt.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn tcl_cold_readiness_does_not_mistake_remote_power_for_companion_readiness() -> Result<()> {
+        for require_companion in [false, true] {
+            let temp = support::Directory::new()?;
+            let (address, worker, pin) = server_as(true, None, "Smart TV", "TCL", true, true)?;
+            let path = tcl_config(&temp, address, pin)?;
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let companion_address = listener.local_addr()?;
+            drop(listener);
+            let mut value: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            value["companion"] = json!({"connect":companion_address,
+                "server_cert_sha256":"00".repeat(32),"token":"ab".repeat(32),
+                "fingerprint":"fixture-build","incremental":"fixture","timeout_seconds":1});
+            temp.config("tcl.json", &value)?;
+            let manager = TclManager::open(&path)?;
+            assert!(manager.companion_configured());
+            assert_eq!(
+                manager.routine_ready(require_companion)?,
+                !require_companion
+            );
+            worker.join().expect("server")?;
+            assert!(
+                !path.with_extension("power.state.json").exists(),
+                "readiness sends no key"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tcl_unavailable_shutdown_is_bounded_and_never_sends_wake_or_records_a_key() -> Result<()> {
+        use std::net::UdpSocket;
+        let temp = support::Directory::new()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        drop(listener);
+        let udp = UdpSocket::bind("127.0.0.1:0")?;
+        udp.set_nonblocking(true)?;
+        let path = tcl_config(&temp, address, "00".repeat(32))?;
+        let mut value: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        value["timeout_seconds"] = json!(1);
+        value["verify_seconds"] = json!(1);
+        value["wake"] = json!({"mac":"02:00:00:00:00:40","wake_address":udp.local_addr()?});
+        temp.config("tcl.json", &value)?;
+        let mut manager = TclManager::open(&path)?;
+        let started = Instant::now();
+        let result = manager.apply(false)?;
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(result["verified"], false);
+        assert_eq!(result["outcome"], "not_sent");
+        assert_eq!(result["phase"], "connect_recovery");
+        assert_eq!(result["command_sent"], false);
+        assert_eq!(result["wake_packet_sent"], false);
+        assert!(udp.recv(&mut [0; 128]).is_err());
+        assert!(!path.with_extension("power.state.json").exists());
         Ok(())
     }
 

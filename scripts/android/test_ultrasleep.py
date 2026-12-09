@@ -94,6 +94,32 @@ class ScheduleTests(unittest.TestCase):
         self.assertIn(b'--run Etc/UTC 1290 375',files[ultrasleep.BOOT])
         self.assertIn('--run Etc/UTC 1290 375',commands[-1])
 
+class IsolatedProfileTests(unittest.TestCase):
+    def profile(self):
+        root='/data/local/host-services/example'
+        return {'ssh':'fixture','su':'/system/bin/su','prefix':'/synthetic/admin/usr','homewire':'/synthetic/runtime/homewire','guard':'/synthetic/guard',
+                'units':[{'pidfile':'/synthetic/supervisor.pid','marker':'/synthetic/supervisor','launcher':'/synthetic/launcher'}],
+                'freeze_executables':[], 'isolated_processes':[{'uid':10001,'executable':root+'/worker','bootstrap':root+'/service-bootstrap',
+                    'context':'u:r:untrusted_app_32:s0:c1,c256','signal_helper':root+'/service-runner'}]}
+
+    def read(self,value):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'profile.json';path.write_text(json.dumps(value));path.chmod(0o600)
+            return ultrasleep.load(path)
+
+    def test_isolated_profile_keeps_administrative_prefix_separate(self):
+        value=self.read(self.profile())
+        self.assertNotEqual(value['prefix'],value['homewire'])
+        self.assertEqual(value['isolated_processes'][0]['uid'],10001)
+
+    def test_invalid_identity_writable_code_and_duplicate_freeze_routes_fail(self):
+        for field,value in [('uid',True),('uid',0),('context','u:r:magisk:s0'),('bootstrap','/data/user/0/org.example.app/files/bootstrap')]:
+            profile=self.profile();profile['isolated_processes'][0][field]=value
+            with self.subTest(field=field,value=value),self.assertRaises(ValueError):self.read(profile)
+        profile=self.profile();profile['freeze_executables']=[profile['isolated_processes'][0]['executable']]
+        with self.assertRaises(ValueError):self.read(profile)
+
+
 class TelegramTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -148,6 +174,25 @@ class TelegramTests(unittest.TestCase):
 
 
 class ServiceTransactionTests(unittest.TestCase):
+    def test_isolated_signal_uses_uid_dropping_bootstrap_without_root_kill(self):
+        bootstrap=self.path/'bootstrap'
+        recorded=self.path/'bootstrap-arguments'
+        bootstrap.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > '+shlex.quote(str(recorded))+'\n')
+        bootstrap.chmod(0o700)
+        result=self.run_shell('kill() { exit 99; }\nisolated_signal freeze 123 456 10001 /data/local/host-services/example/worker '+shlex.quote(str(bootstrap))+' u:r:untrusted_app_32:s0:c1,c256 /data/local/host-services/example/service-runner')
+        self.assertEqual(result.returncode,0,result.stderr)
+        args=recorded.read_text().splitlines()
+        self.assertEqual(args[:7],['--protocol-version','1','--uid','10001','--context','u:r:untrusted_app_32:s0:c1,c256','--'])
+        self.assertIn('signal',args)
+        self.assertEqual(args[-2:],['--action','freeze'])
+
+    def test_failed_isolated_resume_keeps_the_recovery_journal(self):
+        txn=self.journal()
+        result=self.run_shell('signal_isolated() { return 1; }\nleave')
+        self.assertNotEqual(result.returncode,0)
+        self.assertTrue(txn.exists())
+        self.assertFalse((self.state/'restore-proof').exists())
+
     """Run the real shell transaction with synthetic radios and supervisors."""
 
     def setUp(self):

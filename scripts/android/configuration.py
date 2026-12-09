@@ -71,7 +71,11 @@ def validate_startup(settings, routines):
                 raise ValueError('Invalid startup entity')
         elif step.get('action') == 'routine' and set(step) == {'action', 'name'}:
             name = step['name']
-            if name not in ('tv_on', 'computer_on') or name.removesuffix('_on') not in routines:
+            if name == 'meaco_day':
+                preset = routines.get('meaco', {}).get('day', {})
+                if not isinstance(preset, dict) or preset.get('mode') != 'manual' or preset.get('sleep', False) is not False:
+                    raise ValueError('Startup Meaco day requires a manual preset with sleep disabled')
+            elif name not in ('tv_on', 'computer_on') or name.removesuffix('_on') not in routines:
                 raise ValueError('Missing or unsupported startup child routine')
             if name == 'tv_on' and routines['tv'].get('target') != 'tcl':
                 raise ValueError('Startup list requires configured TCL routine')
@@ -118,7 +122,11 @@ def validate_shutdown(name, settings, routines, adapters, groups=None):
                 raise ValueError('Shutdown step requires a configured device group')
             if action == 'routine':
                 child = step['name']
-                if child not in ('tv_off', 'computer_off') or child.removesuffix('_off') not in routines:
+                if child == 'meaco_night':
+                    preset = routines.get('meaco', {}).get('night')
+                    if name != 'sleep' or 'meaco' not in adapters or not isinstance(preset, dict):
+                        raise ValueError('Sleep Meaco night requires its adapter and configured night preset')
+                elif child not in ('tv_off', 'computer_off') or child.removesuffix('_off') not in routines:
                     raise ValueError('Missing or unsupported shutdown routine')
                 if child == 'tv_off' and routines['tv'].get('target') != 'tcl':
                     raise ValueError('Shutdown list requires verified TCL TV shutdown')

@@ -16,7 +16,7 @@ families. The file is bounded to 64 KiB and requires `version: 1`.
 | `routines.meaco` | Day/night presets, previously `meaco.json`'s `presets` |
 | `routines.tv` | TCL outlet sequencing below, or legacy `plug`, `shutdown_policy`, `timings` for Samsung/DIGI |
 | `routines.leave_house`, `routines.sleep` | Explicit shutdown lists, with optional PC/kitchen groups for leave_house |
-| `routines.wake_up` | Explicit power-on list with required device exclusions |
+| `routines.wake_up` | Explicit startup list with required device exclusions and optional dehumidifier day preset |
 | `automations.meaco` | `timezone`, `day`, `night`, previously Meaco `schedule` |
 | `automations.lights` | L900 curve/location/timezone settings, previously lights `automation` |
 | `services` | `api`, `alerts`, `history`, `mobile`, `weather`, `shopping`, `radio`, `speech`; see [services](services.md) |
@@ -97,8 +97,12 @@ adapters, TV/PC routines and synthetic outlet names already configured:
 explicitly passes the corresponding boolean flag. PC shutdown cannot appear in
 its mandatory list or kitchen group. `sleep` accepts no nonempty optional groups.
 Requesting an unconfigured optional group fails before device I/O.
-Only `tv_off` (verified TCL sequencing) and `computer_off` are allowed as child
-routines; arbitrary tools, power-on routines and recursive lists are rejected.
+Child routines permit `tv_off` (verified TCL sequencing) and `computer_off`.
+`sleep` also permits an explicitly configured `meaco_night` preset, for example
+`{"action":"routine","name":"meaco_night"}`. It applies and verifies that preset
+without cutting the dehumidifier supply; a failed Meaco step leaves independent
+shutdown steps running and reports partial completion. It is not allowed in
+`leave_house`. Arbitrary tools, other power-on routines and recursive lists are rejected.
 The existing child routine owns device shutdown and dependent outlet cutoff.
 PC shutdown without configured completion evidence leaves its outlet on and
 reports the household routine incomplete.
@@ -153,8 +157,8 @@ entities whose adapters and child routines are already configured:
 }
 ```
 
-Only `tv_on` (configured TCL sequencing) and `computer_on` are accepted as child
-routines. They retain outlet-first ordering, identity checks and readiness
+`tv_on` (configured TCL sequencing), `computer_on`, and `meaco_day` are accepted as child
+routines. TV/PC retain outlet-first ordering, identity checks and readiness
 verification. `power_on` supports ordinary switches, lights and dehumidifiers
 with a supported absolute power setting. It preserves brightness, colours,
 humidity targets, modes and timers. Existing overload, overheating and device
@@ -166,10 +170,37 @@ through a child routine; exclusions do not query or switch off those devices.
 Other explicitly included supply outlets verify relay power, not attached-appliance
 readiness.
 
+To restore a TV's supply without sending a TV wake command, exclude the TV
+entity and explicitly include its outlet with `power_on`, for example:
+
+```json
+"wake_up": {
+  "excluded_entities": ["media_player.tcl", "printer.sample_printer", "switch.printer_supply"],
+  "steps": [{"action":"power_on","entity":"switch.display_supply"}]
+}
+```
+
+Leave that supply switch out of the exclusions. This step checks and verifies
+only the relay; it sends no TV power key, network wake or Cast command. The TV's
+own firmware decides its state after mains power returns. Use `tv_on` when the
+TV itself should also wake. External direct TV/outlet controls still require
+maintenance, and PC-owned supplies still require `computer_on`.
+
+Use `{"action":"routine","name":"meaco_day"}` instead of dehumidifier
+`power_on` to resume dehumidification. It requires a configured day preset with
+`mode:"manual"` and sleep disabled. The existing preset routine reads live state,
+powers on if necessary, clears sleep once, and verifies manual mode and any
+configured humidity target. Matching settings produce no commands, including
+when the scheduler already applied the day preset. Uncertain commands are never
+replayed. This step participates in physical-device exclusions and duplicate
+checks, so it cannot accompany direct power-on for the same dehumidifier.
+The startup preview remains offline and marks `power_only:false` when this step
+is configured; unrelated settings and all timers remain unchanged.
+
 Exclusions protect the resolved physical device, including entity aliases and
 outlets reached by child routines. An excluded target, duplicate device,
 unsupported capability, recursive routine, power-off child, or direct control
-of TV/PC-owned power fails configuration validation. Excluded devices receive
+of TV/PC devices or PC-owned supplies fails configuration validation. Excluded devices receive
 no control; the routine does not forcibly switch them off.
 
 Use `routine_plan` or `routine_run` with `{"routine":"wake_up"}`. No optional
@@ -200,6 +231,14 @@ availability. Configuration presence alone does not enable controls or
 schedules: `--allow-control`, `--schedule`, `--light-schedule` and watch flags
 remain explicit runtime grants. Android updates preserve saved grants.
 
+`--require-agent-policy POLICY_JSON` pins delegated MCP to a root-owned versioned
+resource policy for this daemon generation. `--agent-policy-candidate OUTPUT_JSON`
+with `config-check` creates a mode-600, non-deployable review scaffold from the
+configured API agent's exact tool selection, without device requests. See the
+[policy schema and activation gates](services.md#delegated-resource-policy).
+
+### TCL and outlet
+
 To sequence a TCL and its outlet, configure `adapters.tcl`, `adapters.plugs`
 and this unified routine (the outlet label is synthetic):
 
@@ -217,15 +256,52 @@ and this unified routine (the outlet label is synthetic):
 `tv_on` verifies outlet power first, waits `startup_seconds` (1–60) if it changed,
 then waits up to `ready_seconds` (1–120) for pinned TCL readiness after cold
 boot before verified power-on. With the outlet already on, the TCL adapter handles
-its configured standby wake recovery. `tv_off` requires verified TCL power-off before verified outlet cutoff.
+its configured standby wake recovery. By default, `tv_off` requires verified
+TCL power-off before verified outlet cutoff.
+
+For a dedicated TV outlet and firmware that reliably boots after AC power is
+restored, `cold_start_from_standby: true` opts `tv_on` into a cold start when the
+outlet is on and the pinned TCL explicitly reports standby. The routine verifies
+the outlet off, waits `startup_seconds`, then follows the normal cold-start
+sequence. An on or unavailable reading, or an unresolved TV power attempt,
+keeps the existing wake path with the outlet powered. An identity or protocol
+failure stops the routine. The setting defaults to false.
+
+For a dedicated P110 supplying only the TCL, `cut_off_unreachable_at_zero_load: true`
+also allows cutoff after all TV TCP connection attempts time out or report an
+unreachable host or network before any TV control. Homewire requires two live,
+identity-checked readings five seconds apart with the relay on, voltage present,
+and both power and current at zero. A pending TV power attempt, nonzero or missing
+readings, or a failed read prevents this cutoff. The setting defaults to false.
+The routine reports `outlet_cutoff_basis: "verified_zero_load"` when it uses
+this path and still verifies that the outlet switched off.
+
+For firmware that advertises remote power before cold-boot services are ready,
+set `require_companion_ready: true` in this TV routine. It defaults to false and
+requires a configured, authenticated TCL companion. After the outlet changes to
+on, the same readiness window must confirm both the remote interface and the
+companion before the power-on step and successful routine completion. An absent
+or failing companion leaves the outlet on and stops before a power key; it is
+never treated as ready merely because remote power is readable. This does not
+add a delay or companion requirement to standby recovery when the outlet is
+already on.
 If the outlet is already off, shutdown sends no TV control. Failed or uncertain
 TV controls leave the outlet on and retain the 180-second routine attempt guard.
+After a successfully sent power command, a transport failure while awaiting its
+notification permits read-only reconnections for up to one additional
+`verify_seconds` interval (20 seconds by default). Each connection verifies the
+existing certificate pin and live model/vendor. Only an explicit off report
+allows outlet cutoff; an unreachable TV, missing power report, identity/protocol
+failure or TV still reporting on leaves the outlet powered. No power command,
+wake packet or Cast activation is repeated.
 Direct TCL/outlet power and outlet auto-off changes require `--maintenance`.
 Other outlets and TCL brightness/navigation remain available. The legacy
 Samsung/DIGI routine remains supported with its explicit fixed-delay policy.
 
 TCL recovery is opt-in; see [power and network standby](devices.md#tcl-power-and-network-standby).
 A separate Cast playback adapter does not enable it.
+
+### Migrate existing configuration
 
 To migrate existing private files in place:
 

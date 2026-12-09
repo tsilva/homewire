@@ -1,4 +1,5 @@
 pub mod alerts;
+pub mod authorization;
 pub mod awair;
 pub mod battery;
 pub mod brightness;

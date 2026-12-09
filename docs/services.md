@@ -124,9 +124,10 @@ for this delivery type. Keep the URL in protected private configuration because
 it contains the bot token. A changed recipient invalidates the previous receipt.
 Telegram delivery requires both HTTP success and `ok: true` with a message ID;
 response bodies and token-bearing URLs are never included in delivery errors.
-Messages use plain text. `tank_full` becomes a request to empty the dehumidifier
-tank, and confirmed recovery sends an explicit resolved message. This is outbound
-notification only; it does not enable an agent's Telegram input channel. Recipient reading and phone display are not guaranteed.
+Messages use plain text. Dehumidifier tank-full alerts start with 💧 and ask
+the recipient to empty the tank. Confirmed dehumidifier recovery messages start
+with ✅. This is outbound notification only; it does not enable an agent's
+Telegram input channel. Recipient reading and phone display are not guaranteed.
 See [Telegram's sendMessage contract](https://core.telegram.org/bots/api#sendmessage).
 
 `history_series {}` lists configured entities/retention. `history_query` accepts
@@ -144,6 +145,72 @@ private 32 KiB state file. Duplicate incomplete names are suppressed.
 `radio_search {"name":"..."}` returns up to 8 resolved station URLs.
 `tts_media {"text":"..."}` accepts 1–200 characters and returns a public MP3 URL
 for `media_play`. Google receives that text when playback fetches the URL. These public services require Internet and are best effort.
+
+## Delegated resource policy
+
+Existing tool-only installations retain their behavior. Hardened immutable boot
+descriptors add `--require-agent-policy /absolute/trusted/policy.json`. The file
+and every ancestor must be root-owned and unwritable by services; Android's
+protected system-owned `/data` is the platform exception. Read permission can
+be restricted to the service group. Policy is loaded once per daemon generation.
+
+Missing, malformed or unsupported required policy closes delegated tools and
+discovery while native schedules, owner administration and other API roles stay
+available. There is no fallback to tool-only access. Keep the required flag and
+a compatible policy on rollback; old binaries reject the flag. Changes require
+a deliberate restart. No policy daemon/watcher is added. The policy cannot
+contain a compromised Homewire owner that already holds device credentials.
+
+The strict version-1 schema uses exact per-tool IDs, without wildcards:
+
+```json
+{
+  "version": 1,
+  "minimum_runtime_version": 1,
+  "tools": {
+    "entity_list": {"resources": ["light.sample"]},
+    "light_set": {"resources": ["light.sample"]},
+    "group_set": {
+      "resources": ["group.sample"],
+      "effects": {"group.sample": ["group:group.sample", "entity:light.sample"]}
+    }
+  }
+}
+```
+
+Entity aliases resolve to canonical IDs through the production resolver. Entire
+status batches are authorized before reads. Discovery filters permissions
+before pagination, details and domain/device filters, with scoped counts.
+Group/routine lists include authorized composites with permitted closures.
+Wake and history use configured target/series IDs. Radio, speech, shopping,
+weather and alerts require `service:radio`, `service:speech`, `service:shopping`,
+`service:weather` and `service:alerts`. Read-only hints confer no authority.
+Unclassified tools, including `entity_configure`, are unavailable under version 1.
+
+Typed composite closures contain `entity:CANONICAL_ID`, `wake:CONFIGURED_ID` and
+`group:CONFIGURED_ID` and `metadata:CANONICAL_ID` for disclosed exclusions,
+covering nested routines, groups, implicit outlets,
+readiness/shutdown/wake targets and selected optional branches. Authorization
+never parses human-readable plans. The owner resolves every effect before
+starting controls/workers and retains one policy/configuration generation.
+Existing schema, range, identity, maintenance, power ownership, fault/attempt
+and no-replay guards remain enforced. All four configured `leave_house` PC/
+kitchen combinations remain available; other routines still reject those flags.
+Speech retains its existing arbitrary-text feature and provider boundary.
+
+`homewire --config .local/home.json --agent-policy-candidate .local/policy-review.json config-check`
+creates a private review scaffold from the configured API agent tool selection.
+Its `deployable:false` wrapper is deliberately rejected as a loadable policy.
+Review/tighten the inner `policy`, then stage it under the immutable closure in
+a separately authorized window. New entities or effects need explicit review.
+One shared backend bearer does not attest an assistant channel: existing
+channel restrictions remain a separate runtime boundary.
+
+Owner IPC accepts API role messages only from the daemon's own frontend PID,
+obtained through Linux/Android `SO_PEERCRED` or macOS `LOCAL_PEERPID`. JSON roles
+cannot promote another process to dashboard/mobile authority. The raw owner
+socket remains private; unrelated service UIDs must never receive it. Trusted
+local owner administration remains available.
 
 ## Native Android companion
 

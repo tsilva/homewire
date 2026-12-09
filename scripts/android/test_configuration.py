@@ -12,6 +12,36 @@ from test_deployment import fixture
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_sleep_accepts_configured_night_preset_only(self):
+        import copy
+        value = {'version': 1, 'adapters': {'meaco': {}}, 'routines': {
+            'meaco': {'night': {'mode': 'purify', 'sleep': True}},
+            'sleep': {'steps': [{'action': 'routine', 'name': 'meaco_night'}]}}}
+        configuration.validate(value)
+        for variant in ('missing_adapter', 'missing_preset', 'leave_house', 'day'):
+            invalid = copy.deepcopy(value)
+            if variant == 'missing_adapter':
+                invalid['adapters'].pop('meaco')
+            elif variant == 'missing_preset':
+                invalid['routines']['meaco'].pop('night')
+            elif variant == 'leave_house':
+                invalid['routines']['leave_house'] = invalid['routines'].pop('sleep')
+            else:
+                invalid['routines']['sleep']['steps'][0]['name'] = 'meaco_day'
+            with self.assertRaises(ValueError):
+                configuration.validate(invalid)
+
+    def test_startup_day_requires_awake_manual_preset(self):
+        import copy
+        value={'version':1,'adapters':{'meaco':{}},'routines':{
+            'meaco':{'day':{'mode':'manual'}},'wake_up':{
+                'steps':[{'action':'routine','name':'meaco_day'}],
+                'excluded_entities':['switch.protected_load']}}}
+        self.assertIs(configuration.validate(value),value)
+        for preset in ({}, None, {'mode':'purify'}, {'mode':'manual','sleep':True}):
+            invalid=copy.deepcopy(value);invalid['routines']['meaco']['day']=preset
+            with self.subTest(preset=preset),self.assertRaises(ValueError):configuration.validate(invalid)
+
     def test_light_groups_and_shutdown_reference_are_explicit_and_bounded(self):
         import copy
         value={'version':1,'adapters':{'lights':{}},'groups':{'sample_lights':{'members':['light.sample_bulb','light.sample_strip']}},

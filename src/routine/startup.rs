@@ -34,6 +34,28 @@ pub struct Manager {
     _lock: crate::config::FileLock,
 }
 impl Manager {
+    pub(crate) fn effects(&self, devices: &Devices) -> Result<Vec<String>> {
+        let mut effects = Vec::new();
+        // Exclusions are disclosed by previews/results but confer no control
+        // authority. Keep this read footprint distinct from action targets.
+        for id in &self.settings.excluded_entities {
+            effects.push(format!(
+                "metadata:{}",
+                crate::entity::resolve(devices, id)?.id()
+            ));
+        }
+        for step in &self.settings.steps {
+            match step {
+                Step::Routine { name } => {
+                    effects.extend(super::effects(devices, name, true, true)?)
+                }
+                Step::PowerOn { entity } => {
+                    effects.push(crate::authorization::entity_effect(devices, entity)?)
+                }
+            }
+        }
+        Ok(effects)
+    }
     pub(crate) fn open(source: &Source<'_>) -> Result<Self> {
         let settings: Settings = source.decode()?;
         if settings.steps.is_empty()
@@ -42,7 +64,9 @@ impl Manager {
             || settings.excluded_entities.len() > 16
             || settings.excluded_entities.iter().any(|id| !valid_id(id))
             || settings.steps.iter().any(|step| match step {
-                Step::Routine { name } => !matches!(name.as_str(), "tv_on" | "computer_on"),
+                Step::Routine { name } => {
+                    !matches!(name.as_str(), "tv_on" | "computer_on" | "meaco_day")
+                }
                 Step::PowerOn { entity } => !valid_id(entity),
             })
         {
@@ -84,11 +108,20 @@ impl Manager {
                     if match name.as_str() {
                         "tv_on" => devices.tcl_routine.is_none(),
                         "computer_on" => devices.computer_routine.is_none(),
+                        "meaco_day" => !devices.meaco.as_ref().is_some_and(|m| {
+                            m.preset(super::meaco::Operation::Day)
+                                .is_some_and(|p| p.mode == "manual" && !p.sleep)
+                        }),
                         _ => true,
                     } {
                         return Err(error(
                             "wake_up child routine is not configured or unsupported",
                         ));
+                    }
+                    if name == "meaco_day" {
+                        let entity = crate::entity::resolve(devices, "dehumidifier.meaco")?;
+                        include(&mut targets, &excluded, entity.device)?;
+                        continue;
                     }
                     if name == "tv_on" {
                         devices
@@ -128,7 +161,9 @@ impl Manager {
     pub(crate) fn preview(&self) -> Value {
         json!({"steps":self.settings.steps,"excluded_entities":self.settings.excluded_entities,
             "live_state_checked":false,"provisional":true,"execution":"concurrent_best_effort",
-            "power_only":true,"preserve_other_settings":true,
+            "power_only":!self.settings.steps.iter().any(|s| matches!(s, Step::Routine { name } if name == "meaco_day")),
+            "preserve_other_settings":true,
+            "dehumidifier_day":"when configured, apply the daytime preset; read live state and skip matching settings, including after a scheduled day run",
             "ordering":"child TV/PC routines power their outlets before starting devices",
             "outlet_verification":"confirms relay power, not attached appliance readiness",
             "failure_policy":"continue independent steps; never replay automatically"})
@@ -178,11 +213,15 @@ fn include(targets: &mut Vec<Device>, excluded: &[Device], device: Device) -> Re
 fn power_target(devices: &Devices, id: &str) -> Result<(Device, &'static str)> {
     let entity = crate::entity::resolve(devices, id)?;
     if entity.field.is_some()
+        // An explicit startup supply step may restore a TV-owned relay while
+        // the separately excluded TV receives no command. External controls
+        // retain routine ownership; PC supplies still require computer_on.
         || devices.tv_owns_power(entity.device)
+            && !matches!((entity.domain, entity.capabilities), (Domain::Switch, Capabilities::Power))
         || devices.computer_owns_power(entity.device)
     {
         return Err(error(
-            "Use the TV/PC child routine for owned power; sensor fields cannot be powered on",
+            "Use a TV/PC child routine for device power; only an explicit TV supply switch may be restored separately; sensor fields cannot be powered on",
         ));
     }
     let tool = match (entity.domain, entity.capabilities) {
@@ -246,6 +285,12 @@ fn step_run(step: &Step, control: &mut impl Control) -> Result<Value> {
     };
     let result = &reply["result"];
     let verified = match step {
+        Step::Routine { name } if name == "meaco_day" => {
+            result["operation"] == "day"
+                && result["state"]["power"] == true
+                && result["state"]["mode"] == "manual"
+                && result["changed"].is_boolean()
+        }
         Step::Routine { .. } => result["completed"] == true && result["verified"] == true,
         Step::PowerOn { .. } => {
             result["status"]["power"] == true
@@ -266,6 +311,36 @@ fn sequence(steps: &[Step], control: impl Fn(usize, &Step) -> Result<Value> + Sy
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn daytime_child_accepts_verified_no_change_and_rejects_sleep_or_power_only() {
+        struct Day(Value);
+        impl Control for Day {
+            fn routine(&mut self, _: &str) -> Result<Value> {
+                Ok(json!({"result":self.0}))
+            }
+            fn power_on(&mut self, _: &str) -> Result<Value> {
+                panic!("Unexpected power command")
+            }
+        }
+        let step = Step::Routine {
+            name: "meaco_day".into(),
+        };
+        for changed in [false, true] {
+            assert!(step_run(&step, &mut Day(json!({"operation":"day","changed":changed,"state":{"power":true,"mode":"manual"}}))).is_ok());
+        }
+        for mode in ["sleep", "purify"] {
+            assert!(
+                step_run(
+                    &step,
+                    &mut Day(
+                        json!({"operation":"day","changed":true,"state":{"power":true,"mode":mode}})
+                    )
+                )
+                .is_err()
+            );
+        }
+        assert!(step_run(&step, &mut Day(json!({"completed":true,"verified":true}))).is_err());
+    }
     #[derive(Default)]
     struct Fake {
         calls: Vec<String>,

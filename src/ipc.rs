@@ -20,6 +20,42 @@ use std::{
 const REPLY_LIMIT: usize = 1024 * 1024;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// HTTP frontends run in this daemon. A JSON role is accepted only across a
+/// kernel-authenticated same-process connection, never from another UID/PID.
+fn internal_frontend(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            option: i32,
+            value: *mut std::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (level, option, words) = (1, 17, 3usize); // SOL_SOCKET, SO_PEERCRED
+    #[cfg(target_os = "macos")]
+    let (level, option, words) = (0, 2, 1usize); // SOL_LOCAL, LOCAL_PEERPID
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    return false;
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        let mut peer = [0u32; 3];
+        let expected = (words * std::mem::size_of::<u32>()) as u32;
+        let mut size = expected;
+        (unsafe {
+            getsockopt(
+                stream.as_raw_fd(),
+                level,
+                option,
+                peer.as_mut_ptr().cast(),
+                &mut size,
+            ) == 0
+        }) && size == expected
+            && peer[0] == std::process::id()
+    }
+}
 /// Room for both API workers and ordinary bridge clients, without an unbounded backlog.
 pub const DEVICE_QUEUE_CAPACITY: usize = 4;
 
@@ -133,7 +169,16 @@ impl Server {
                                     continue;
                                 }
                             };
-                            if let Some(reply) = mcp::invalid_request(&request) {
+                            if request["method"] == "homewire/api" && !internal_frontend(&stream) {
+                                let _ = write_reply(
+                                    &mut stream,
+                                    Some(mcp::rpc_error(
+                                        request["id"].clone(),
+                                        -32602,
+                                        "API origin is not the internal frontend",
+                                    )),
+                                );
+                            } else if let Some(reply) = mcp::invalid_request(&request) {
                                 let _ = write_reply(&mut stream, Some(reply));
                             } else if crate::api::protocol_only(&request)
                                 || !matches!(

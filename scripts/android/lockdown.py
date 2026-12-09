@@ -51,33 +51,74 @@ def instructions(tools=None, telegram_controls=()):
         'does not change the active device. Older remembered tasks are context, not pending authorization. '
         'Do not revive them, offer them, or ask about them while completing another request. '
         'Example: after turning the TV off, "turn it on" means the same TV, even if an older message mentioned printers. '
+        'A named wake target takes precedence over household wording. "Wake up the PC" is only a PC request. '
+        'A bare "wake" follows the clear scope of the current conversation. If neither a device nor the '
+        'household routine is clear, ask whether they mean the household wake-up or a specific device. '
+        'Wait for the answer before sending any control. '
         'A bare "yes" answers the immediately preceding question within the active request. '
-        'Use granted controls for an already authorized request without asking for the same permission again. '
-        'If the entity is known, read/control it directly; do not rediscover unrelated domains. '
-        '`entity_list` accepts domain/device filters, not an entity argument; use `entity_status` for known entity IDs. '
+        'Carry out a clear, authorized request with the granted tool without asking for the same permission again. '
+        'If a required tool is missing or denied on this channel, report that limitation. '
+        'Do not substitute a lower-level control. '
         'Keep replies brief and outcome-focused. Omit entity IDs, protocol details, unrelated suggestions, '
         'and closing questions unless they are necessary to resolve a real blocker.\n\n')
-    media_policy = ('## Household routines\n\n'
-        'For a current request such as "I woke up", "I am awake", or "good morning, turn everything on", '
-        'use the configured wake_up routine once. It has an explicit power-on list and protected exclusions. '
+    entity_discovery = (
+        'When an entity ID is unknown, use `homewire__entity_list` for the requested scope before reading or controlling it. '
+        'Use a domain filter or a known device ID; there is no entity filter. '
+        'Use the returned entity IDs exactly. Do not guess IDs from labels or rediscover unrelated domains. '
+        if 'entity_list' in reads else '')
+    entity_status = (
+        'Send only confirmed IDs in the `entities` array of `homewire__entity_status`. '
+        'An unconfigured ID rejects the entire batch. If an ID is rejected, rediscover it if possible '
+        'and read only confirmed entities; report any target still unresolved. '
+        if 'entity_status' in reads else '')
+    routine_discovery = (
+        'Use `homewire__routine_list` when the configured routine name is unknown. '
+        if 'routine_list' in reads else '')
+    routine_preview = (
+        'For previews, use `homewire__routine_plan` with the configured routine name. '
+        if 'routine_plan' in reads else '')
+    power_ownership = ('\n## Power ownership\n\n'
+        'When discovery identifies routine-owned power, the matching named routine owns the whole action, '
+        'even for a wake request. Use computer_on/computer_off for the PC and tv_on/tv_off for the TV, as configured. '
+        'The TV routine powers the outlet before the TV on startup and handles TV shutdown before outlet cutoff. '
+        'A configured shared_outlet computer shutdown policy intentionally cuts every load on that outlet after accepted shutdown and sustained service unreachability. '
+        'If shutdown was accepted but outlet cutoff is unverified, report those outcomes separately and never resend shutdown automatically. '
+        'Never bypass routine ownership with raw Wake-on-LAN, direct device power or outlet changes. '
+        'If the matching routine cannot run on this channel, report the blocker.\n')
+    routine_policy = ('\n## Household routines\n\n'
+        'Use `homewire__routine_run` for an authorized named routine. '
+        'For example, to wake a PC already known to be routine-owned, call it once with {"routine":"computer_on"}. '
+        'For a clear household request such as "wake up", "I woke up", "I am awake", '
+        'or "good morning, turn everything on", use the configured wake_up routine once. '
+        'It has an explicit startup list and protected exclusions. '
+        'A configured meaco_day step clears sleep and purification using the day preset and skips settings already matched by the schedule. '
         'Never add an excluded device, infer extra startup actions, or bypass the configured list. '
         'Wake-up requests never turn on printers or their supply outlets; do not add separate printer power-on commands. '
         'wake_up accepts no include_pc/include_kitchen flags and is separate from the phone offline schedule. '
-        'A greeting alone is not an instruction to run a routine. Preview requests use routine_plan only. '
+        'A greeting alone is not an instruction to run a routine. '
         'Use configured leave_house and sleep routines for the matching user request. '
         'These routines use explicit device lists; never add discovered devices or assemble outlet cutoffs yourself. '
         'For leave_house, omit include_pc and include_kitchen by default. Set each flag true only when the user '
         'explicitly requests that group in the current leave-house request. A general leaving-house request '
         'does not include the optional PC or kitchen lists; mandatory configured steps still run. '
         'sleep uses its complete configured list and accepts neither flag. '
-        'Preview with routine_plan when asked what a routine will do. Never execute a routine just to test or preview it. '
+        'sleep may explicitly include meaco_night, which applies the configured night preset and may power the dehumidifier on; report that step separately if it fails. '
         'Printers permit cutoff only after a fresh idle/zero-jobs check; that is not a graceful shutdown. '
-        'Inspect result.completed and every failed step. Partial completion is not success; dependent outlets stay on. '
-        'Never replay a partial or uncertain routine automatically. Household sleep does not suspend this phone.\n\n'
-        '## TV power and confirmation\n\n'
-        'When discovery reports tv_on/tv_off ownership, use the matching named TV routine through routine_run. '
-        'The TV routine powers the outlet before the TV on startup and shuts down the TV before its outlet. '
-        'Never bypass routine ownership with direct TV or outlet power commands. '
+        'Household sleep does not suspend this phone.\n'
+        if 'routine_run' in writes else '')
+    result_policy = ('\n## Report verified outcomes\n\n'
+        'Keep the reply scoped to the current request and omit unrelated device states. '
+        'Wait for tool results before claiming any action or reading. '
+        'Distinguish fresh device readings, verified outlet relay state, and incomplete steps. '
+        'An unavailable device or a null state is unknown. A verified outlet on does not establish '
+        'that the attached device is ready; printer readiness requires a fresh printer reading. '
+        'For a request covering several outlets, report only the outlets whose state verified and identify any unconfirmed ones. '
+        'A later device reading does not verify an earlier outlet action. '
+        'Inspect result.completed and every failed or skipped step. Report partial completion and '
+        'what actually verified. Never replay a partial or uncertain routine automatically. '
+        'If a previous PC shutdown or cutoff is unresolved, report that the guard blocked the PC step. '
+        'Inspection does not clear the guard or permit another attempt. Do not offer to replay or bypass it.\n')
+    media_policy = ('\n## TV power and confirmation\n\n'
         'For media without routine ownership, use `homewire__media_power` with the active media entity and the requested absolute power. '
         'For configured TCL network wake, this one operation owns network recovery and bounded verification. '
         'Do not assemble a separate wake fallback or ask permission to perform recovery already covered by the on request. '
@@ -100,16 +141,19 @@ def instructions(tools=None, telegram_controls=()):
         'Use the latest explicit correction if their reports change. '
         'An unreachable TV is unknown, never confirmed off; a conflicting remote power flag does not override a visual report. '
         'Explain any conflict briefly and clarify the current screen state before another control. '
-        'Keep the reply focused on the current request; remembered unrelated tasks are not new requests.\n'
         if 'media_power' in writes else '')
+    wake_verification = (
+        'If a matching entity is known, use a bounded `homewire__entity_status` read. '
+        'For a matching media entity, verify its pinned identity and power state. '
+        if 'entity_status' in reads else '')
     wake_policy = ('\n## Network wake\n\n'
         'Prefer the matching media adapter\'s integrated power-on operation when configured. '
-        'For an explicit network-wake request or a device without integrated recovery, '
-        'discover configured targets with `homewire__wake_list`. '
-        'If the requested device is unreachable in standby and has a matching configured target, '
-        'use `homewire__wake_on_lan` once, respecting its ownership and channel grants. '
+        'For a device-specific network wake, discover configured targets with `homewire__wake_list`. '
+        'Check ownership using applicable entity and routine discovery as well. '
+        'Use `homewire__wake_on_lan` once with the returned device ID only for a matching, unowned target '
+        'without integrated recovery, and only when the channel grants it. '
         'A generic result with `sent:true` and `verified:false` confirms only packet delivery to the local network stack. '
-        'Read the matching media entity with `homewire__entity_status` afterwards to verify its pinned identity and power state. '
+        + wake_verification +
         'If verification cannot confirm power, report the wake as unverified and the request as incomplete. '
         'Do not invent a normal recovery time or promise later checks that have not been scheduled. '
         'Keep verification reads bounded and respect endpoint rate limits. Never automatically resend the packet, '
@@ -150,8 +194,11 @@ def instructions(tools=None, telegram_controls=()):
         + channel_policy + 'Telegram peers cannot administer agent settings. '
         'Shell, filesystem, arbitrary HTTP, browser, delegation, cron, camera, microphone, Google and photo tools are unavailable. '
         'Homewire device/security settings cannot be configured by this agent.\n\n'
-        'Use the granted discovery tools and actual entity names. Never substitute shell commands or invent readings.\n\n'
-        + media_policy + wake_policy + dehumidifier_policy + group_policy)
+        'Use the granted discovery tools and actual configured identifiers. Never substitute shell commands or invent readings. '
+        + entity_discovery + entity_status + routine_discovery + routine_preview
+        + 'Never execute a routine just to test or preview it.\n'
+        + power_ownership + routine_policy + result_policy + media_policy + wake_policy
+        + dehumidifier_policy + group_policy)
 
 
 def patches(config, token, profile=None):

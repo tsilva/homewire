@@ -380,6 +380,21 @@ impl Manager {
             )?
             .read()
     }
+    /// Check the live meter on a dedicated, energized P110 without cached usage statistics.
+    pub(crate) fn zero_load(&self, name: &str) -> Result<bool> {
+        let mut device = self.endpoint(name)?.connect(
+            Duration::from_secs(self.config.timeout_seconds),
+            Duration::ZERO,
+        )?;
+        let status = device.read()?;
+        if status.model != Model::P110 || !status.power || status.overloaded != Some(false) {
+            return Ok(false);
+        }
+        let meter = Energy::from_readings(json!({}), device.client.read("get_emeter_data")?)?;
+        Ok(meter.power_w == Some(0.0)
+            && meter.current_a == Some(0.0)
+            && meter.voltage_v.is_some_and(|voltage| voltage > 0.0))
+    }
     pub fn apply(&self, name: &str, power: bool) -> Result<Applied> {
         let mut device = self.endpoint(name)?.connect(
             Duration::from_secs(self.config.timeout_seconds),

@@ -81,6 +81,13 @@ pub struct Settings {
     tls: Option<Arc<rustls::ServerConfig>>,
 }
 impl Settings {
+    pub fn delegated_tools(&self) -> &[String] {
+        self.config
+            .agent
+            .as_ref()
+            .map(|agent| agent.tools.as_slice())
+            .unwrap_or(&[])
+    }
     pub fn from_source(source: &config::Source<'_>) -> Result<Self> {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let mut cfg: Config = source.decode()?;
@@ -558,6 +565,7 @@ fn agent_mcp(
     selection: crate::device::Selection,
     params: &Value,
     allow_control: bool,
+    policy: &crate::authorization::AgentPolicy,
     call: impl FnMut(&str, &Value) -> Result<Value>,
 ) -> Result<Value> {
     let scope = params["tools"]
@@ -566,7 +574,9 @@ fn agent_mcp(
         .ok_or_else(|| error("Missing tool scope"))?;
     Ok(mcp::handle_tools(
         params["data"].clone(),
-        entity::tools(selection).filter(|t| scope.iter().any(|n| n.as_str() == Some(t.name))),
+        entity::tools(selection).filter(|t| {
+            policy.advertises(t.name) && scope.iter().any(|n| n.as_str() == Some(t.name))
+        }),
         mcp::Options {
             allow_control,
             light_names: false,
@@ -581,10 +591,27 @@ pub fn dispatch_protocol(
     request: Value,
     allow_control: bool,
 ) -> Option<Value> {
+    dispatch_protocol_scoped(
+        selection,
+        request,
+        allow_control,
+        &crate::authorization::AgentPolicy::Legacy,
+    )
+}
+pub fn dispatch_protocol_scoped(
+    selection: crate::device::Selection,
+    request: Value,
+    allow_control: bool,
+    policy: &crate::authorization::AgentPolicy,
+) -> Option<Value> {
     let result = if protocol_only(&request) {
-        agent_mcp(selection, &request["params"], allow_control, |_, _| {
-            Err(error("Device calls belong to the owner"))
-        })
+        agent_mcp(
+            selection,
+            &request["params"],
+            allow_control,
+            policy,
+            |_, _| Err(error("Device calls belong to the owner")),
+        )
     } else {
         Err(error("This API request requires the device owner"))
     };
@@ -594,6 +621,19 @@ pub fn dispatch_protocol(
     })
 }
 pub fn dispatch(devices: &mut Devices, request: Value, allow_control: bool) -> Option<Value> {
+    dispatch_scoped(
+        devices,
+        request,
+        allow_control,
+        &crate::authorization::AgentPolicy::Legacy,
+    )
+}
+pub fn dispatch_scoped(
+    devices: &mut Devices,
+    request: Value,
+    allow_control: bool,
+    policy: &crate::authorization::AgentPolicy,
+) -> Option<Value> {
     let id = request["id"].clone();
     let params = &request["params"];
     let role = params["role"].as_str().unwrap_or_default();
@@ -601,9 +641,13 @@ pub fn dispatch(devices: &mut Devices, request: Value, allow_control: bool) -> O
     let data = &params["data"];
     let result = (|| -> Result<Value> {
         if role == "agent" && route == "/mcp" {
-            return agent_mcp(devices.selection(), params, allow_control, |name, args| {
-                entity::call(devices, name, args)
-            });
+            return agent_mcp(
+                devices.selection(),
+                params,
+                allow_control,
+                policy,
+                |name, args| policy.call(devices, name, args),
+            );
         }
         if role == "dashboard" && route == "/api/call" {
             let name = data["name"]
@@ -666,9 +710,13 @@ mod tests {
             );
             let mut params =
                 json!({"tools":names,"data":{"jsonrpc":"2.0","id":1,"method":"tools/list"}});
-            let list = agent_mcp(crate::device::Selection::ALL, &params, true, |_, _| {
-                panic!("discovery must not call devices")
-            });
+            let list = agent_mcp(
+                crate::device::Selection::ALL,
+                &params,
+                true,
+                &crate::authorization::AgentPolicy::Legacy,
+                |_, _| panic!("discovery must not call devices"),
+            );
             if count > MAX_AGENT_TOOLS {
                 assert!(list.is_err());
                 continue;
@@ -676,10 +724,16 @@ mod tests {
             assert_eq!(list?["result"]["tools"].as_array().expect("tools").len(), 3);
             params["data"] = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
                 "params":{"name":"group_set","arguments":{"group":"group.synthetic","power":false}}});
-            let reply = agent_mcp(crate::device::Selection::ALL, &params, true, |name, _| {
-                assert_eq!(name, "group_set");
-                Ok(json!({"synthetic":true}))
-            })?;
+            let reply = agent_mcp(
+                crate::device::Selection::ALL,
+                &params,
+                true,
+                &crate::authorization::AgentPolicy::Legacy,
+                |name, _| {
+                    assert_eq!(name, "group_set");
+                    Ok(json!({"synthetic":true}))
+                },
+            )?;
             assert_eq!(reply["result"]["structuredContent"]["synthetic"], true);
         }
         Ok(())

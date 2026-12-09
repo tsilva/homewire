@@ -12,6 +12,58 @@ fn fixture() -> Value {
         "sleep":{"steps":[{"action":"printer","entity":"printer.office","outlet":"switch.outlet_0"},{"action":"outlet","entity":"switch.outlet_1"},{"action":"routine","name":"computer_off"},{"action":"outlet","entity":"switch.outlet_2"}]}}})
 }
 #[test]
+fn sleep_accepts_only_a_unique_configured_meaco_night_child() -> Result<()> {
+    for variant in [
+        "valid",
+        "missing_adapter",
+        "missing_preset",
+        "duplicate",
+        "day",
+        "leave_house",
+    ] {
+        let t = support::Directory::new()?;
+        let mut value = fixture();
+        value["adapters"]["meaco"] = json!({"device_id":"synthetichumidity","host":"192.0.2.1","local_key":"0123456789abcdef","protocol_version":"3.3"});
+        value["routines"]["meaco"] = json!({"night":{"mode":"purify","sleep":true}});
+        let child = json!({"action":"routine","name":"meaco_night"});
+        value["routines"]["sleep"]["steps"]
+            .as_array_mut()
+            .expect("steps")
+            .push(child.clone());
+        match variant {
+            "missing_adapter" => {
+                value["adapters"]
+                    .as_object_mut()
+                    .expect("adapters")
+                    .remove("meaco");
+            }
+            "missing_preset" => value["routines"]["meaco"] = json!({}),
+            "duplicate" => value["routines"]["sleep"]["steps"]
+                .as_array_mut()
+                .expect("steps")
+                .push(child),
+            "day" => value["routines"]["sleep"]["steps"][4]["name"] = json!("meaco_day"),
+            "leave_house" => value["routines"]["leave_house"]["steps"]
+                .as_array_mut()
+                .expect("steps")
+                .push(child),
+            _ => (),
+        }
+        let path = t.config("home.json", &value)?;
+        let devices =
+            Bundle::load(&path).and_then(|bundle| bundle.expect("bundle").open_devices(None));
+        if variant == "valid" {
+            let mut devices = devices?;
+            let plan = routine::call(&mut devices, "routine_plan", &json!({"routine":"sleep"}))?;
+            assert_eq!(plan["result"]["live_state_checked"], false);
+            assert_eq!(plan["result"]["steps"][4]["name"], "meaco_night");
+        } else {
+            assert!(devices.is_err(), "{variant}");
+        }
+    }
+    Ok(())
+}
+#[test]
 fn plans_are_offline_explicit_and_optional_groups_require_booleans() -> Result<()> {
     let t = support::Directory::new()?;
     let path = t.config("home.json", &fixture())?;

@@ -1,5 +1,6 @@
 /target/
 /.local/
+/.internal/
 /.infisical.json
 *.state.json
 *.lock.json
@@ -11,4 +12,5 @@
 /companion/tv/build/
 __pycache__/
 *.py[cod]
-/.internal/
+/INBOX.md
+/.local/repo-inbox/

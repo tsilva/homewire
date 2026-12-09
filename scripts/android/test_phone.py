@@ -131,8 +131,8 @@ command = "/unchanged"
         with patch.object(phone,'HOMEWIRE',phone.DE_HOMEWIRE),contextlib.redirect_stdout(io.StringIO()):phone.connect(p,'phone')
         new=tomllib.loads(p.writes[phone.ZCONFIG+'.homewire-new'].decode())
         self.assertEqual(new['mcp']['servers'][0]['command'],phone.DE_HOMEWIRE+'/current/homewire')
-        self.assertNotIn(phone.CE_HOMEWIRE,direct_boot.wrapper(10186))
-        self.assertIn('10186',direct_boot.wrapper(10186))
+        self.assertNotIn(phone.CE_HOMEWIRE,direct_boot.wrapper(10001,'/system/bin/su'))
+        self.assertIn('10001',direct_boot.wrapper(10001,'/system/bin/su'))
 
     def test_pairing_codec_rejects_truncation_and_duplicate_fields(self):
         packet=pair_digi.integer(1,2)+pair_digi.integer(2,200)+pair_digi.nested(40,b'abc')

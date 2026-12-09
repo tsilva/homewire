@@ -524,15 +524,37 @@ If services still disappear between maintenance windows, the companion's
 opt-in [standby connection](../companion/tv/README.md#keep-the-connection-available-in-standby)
 keeps the CPU available for incoming requests while the screen is off. This
 uses more standby energy, preserves microphone privacy, and requires the
-connection service to remain enabled. Validate the paired wake key separately.
+connection service to remain enabled. Android idle policy can suppress a
+non-exempt app's acquired wake lock; the companion guide describes the narrowly
+scoped exemption and its rollback. Validate the paired wake key separately.
+
+With a companion that supports `/v1/wake`, set `adapters.tcl.companion.wake_screen`
+to `true` to try its authenticated, absolute screen wake first. Keep its standby
+connection enabled. A transport outage during the initial read can still use the
+configured paired or network wake path. Once Homewire submits a companion wake,
+only read-only verification follows. The companion reports acceptance, and the
+pinned Android TV Remote service must report on before the routine succeeds.
+Choose either companion wake or `cast_wake`.
 
 MCP uses the same standard tools; writes require `--allow-control`. TCL has no
 additional legacy tools. `media_power` skips a matching fresh power state.
 By default, on sends one absolute WAKEUP key; off sends one POWER key only after
-the pinned session confirms the exact identity and an on state. Some firmware
-ignores SLEEP. Both directions persist their attempt privately in
-`tcl.power.state.json` before sending and verify on the same session. An
-unconfirmed attempt blocks another power operation for 120 seconds, including
+the pinned session confirms the exact identity and an on state. If the TV reports
+standby while the session is waiting for input readiness, shutdown completes
+without sending a toggle. Some firmware ignores SLEEP. Both directions persist
+their attempt privately in `tcl.power.state.json` before sending and first verify
+on the same session. An off request can reconnect after transient transport
+failures before sending
+any control, within a total connection window of the larger of `timeout_seconds`
+and `verify_seconds`. This recovery sends no wake packet or power key; identity
+and protocol failures stop immediately. After a successfully sent power key, a
+transport failure during verification permits pinned read-only reconnections for
+one additional `verify_seconds` interval. A fresh report matching the request is
+required. Failure details record a fresh recheck that reported the opposite
+state and distinguish TCP connection failures from failures while establishing
+the remote session or reading power. No power key, wake packet or Cast
+activation is replayed. An unconfirmed attempt blocks another power operation
+for 120 seconds, including
 after restart. Only confirmation of the requested state clears it; an off
 reading cannot clear an uncertain on attempt. Legacy saved shutdown attempts
 remain supported. Invalid, nonprivate or mismatched state blocks opening the
@@ -1050,10 +1072,14 @@ if the authenticated service is not already running, and verifies readiness.
 Startup reads identity, relay and protection state without energy statistics;
 an unavailable energy-statistics method does not block waking the computer.
 Enable persistent WoL on the host NIC separately; wake after outlet power loss
-also depends on firmware support. Metered `computer_off` reads the P110 relay and meter,
-requires auto-off to be confirmed inactive, and requires running consumption
-more than 10 W above the configured standby threshold before sending one signed
-orderly shutdown request. After authenticated acceptance, it waits for both the
+also depends on firmware support. Metered `computer_off` reads the P110 relay and meter
+and requires auto-off to be confirmed inactive. If the signed service is transport-unreachable,
+it sends one WoL packet and waits for authenticated running readiness before rereading
+the meter. This handles sleep and soft-off without treating low draw as proof of shutdown.
+Readiness, authentication or protocol failures abort without outlet cutoff. Running
+consumption must still be more than 10 W above the configured standby threshold before
+sending one signed orderly shutdown request. Resuming an accepted shutdown never wakes
+the computer or resends shutdown. After authenticated acceptance, it waits for both the
 service to become unreachable and consumption to stay at/below the calibrated
 threshold continuously for the configured interval, with at least three fresh
 samples. Any reachable service or higher consumption restarts that interval.
@@ -1061,6 +1087,21 @@ Only then does it persist the cutoff attempt, turn off the outlet and verify
 its relay. Missing/invalid consumption, unknown/active auto-off, authentication
 or protocol errors, device errors and timeouts abort without cutting power.
 Transport unavailability alone never authorizes cutoff.
+
+For a deliberately shared outlet whose other loads may safely lose power, select
+`shutdown_policy: "shared_outlet"`, omit `shutdown_verification`, and configure
+`shared_outlet_verification` with `stable_seconds`, `timeout_seconds`, and
+`poll_seconds` (the same timing bounds as metered verification). This policy
+explicitly cuts power to **every load on that outlet**. It requires authenticated
+shutdown acceptance, at least three fresh transport-unreachable service probes
+across the stable interval, and unchanged identity-checked relay/auto-off state.
+It does not use consumption as a gate, because other loads can keep drawing power.
+Authentication/protocol failures and a responding service still prevent cutoff.
+A sleeping or soft-off computer is woken once to obtain authenticated shutdown
+acceptance; an already-off outlet needs no wake. Verification-only resume never
+wakes or resends shutdown. This is corroborated service evidence, not a separate
+hardware power-state sensor. Use the metered policy when other loads must stay on
+or sustained standby consumption is required before cutoff.
 
 Use [computer-routine.json](../examples/computer-routine.json) as a schema example,
 not as a universal threshold. Measure actual orderly-shutdown standby consumption
@@ -1090,11 +1131,41 @@ after an uncertain result, including across backend restart. Accepted shutdowns
 also persist their acceptance time and a fingerprint binding both devices and
 credentials. For up to 10 minutes, an explicit `computer_off` call may resume
 verification after timeout/restart without resending shutdown. Changing a
-calibrated threshold does not change that equipment fingerprint. Changed devices
-or credentials, expired acceptance and unresolved attempts fail explicitly.
+calibrated threshold preserves that equipment fingerprint. Changed devices or
+credentials and unresolved attempts fail explicitly.
+
+After the ten-minute window, `computer_on` can retire a matching acceptance if
+the verified outlet relay is off or the authenticated computer service reports
+that the OS is running. It saves the latest expired record privately in
+`computer-routine.state.last-expired-startup.json` and persists a new attempt
+before startup. If the outlet is on and the computer cannot be verified as
+running, the guard stays active. An expired acceptance cannot authorize cutoff.
 Acceptance is consumed and the attempt timestamp refreshed before relay cutoff,
 so an uncertain cutoff cannot be replayed as a resumed verification. Errors leave
 outlet power unchanged after any completed startup step; no implicit rollback occurs.
+
+#### Acknowledge an expired computer shutdown
+
+For an expired acceptance, independently verify the computer and its configured
+outlet state before acknowledging the journal. If either state is uncertain,
+leave the acceptance in place. With the Homewire owner stopped, review the
+private `computer-routine.state.json` beside the owner configuration and record
+the SHA-256 of those exact bytes. Pass that digest to the local command.
+
+```sh
+sha256sum /path/to/computer-routine.state.json
+homewire computer-acknowledge-shutdown /path/to/computer-routine.state.json REVIEWED_SHA256
+```
+
+The command takes the routine's exclusive lock and refuses changed, fresh, or
+invalid records. It durably preserves the original bytes as
+`computer-routine.state.before-ack.json` beside the journal, then clears the
+active acceptance and identity while retaining the attempt timestamp. It opens
+no devices and records no verification result. If an interrupted write leaves
+the original journal active, a retry can reuse a byte-for-byte matching backup.
+Securely archive a different existing backup before acknowledging another record.
+
+#### Disable or roll back the shutdown service
 
 Disable with `sudo systemctl disable --now homewire-power.service`. Remove its
 Polkit rule to revoke the OS privilege. For binary rollback, select the preserved
@@ -1129,10 +1200,12 @@ an explicit UDP destination with a nonzero port. A subnet broadcast destination
 is typical. Duplicate MACs, including aliases of Samsung targets, are rejected.
 Configuration is locked across processes; use daemon/bridge for multiple clients.
 
-`wake_list {}` returns device IDs, whether wake can be verified, and whether TV
-ownership requires maintenance. It performs no network requests and exposes no
-MACs or destinations. `wake_on_lan {"device":"wol.workstation"}` selects only
-configured IDs, accepts no caller-supplied MAC/address, and sends one 102-byte
+`wake_list {}` returns device IDs, whether wake can be verified, and ownership
+metadata. Use the matching routine for routine-owned PC and TV targets. Direct
+wake of those targets requires maintenance. Discovery performs no network
+requests and exposes no MACs or destinations. A call such as
+`wake_on_lan {"device":"wol.workstation"}` selects only configured IDs, accepts
+no caller-supplied MAC/address, and sends one 102-byte
 magic packet without retries. Generic results contain `sent:true`,
 `verified:false` and `evidence:"magic_packet_sent_once"`. No reachability probe,
 power state, shutdown capability or successful wake is inferred from the send.

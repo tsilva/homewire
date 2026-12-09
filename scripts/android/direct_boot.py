@@ -18,11 +18,31 @@ def root_sh(serial,command,data=None):
     if p.returncode:raise RuntimeError(p.stderr.decode(errors='replace') or 'Root command failed')
     return p.stdout
 
+def unprivileged_run():
+    # Launch and mutable I/O run after the UID drop. The fixed root restart
+    # loop retains stop compatibility and never opens application log files.
+    return '\n'.join([
+        'root=' + q(ROOT),
+        'umask 077',
+        '  "$root/launch" 2>&1 |',
+        '  while IFS= read -r line; do',
+        '    if [ "$(stat -c %s "$root/log/current" 2>/dev/null || echo 0)" -ge 65536 ]; then',
+        '      mv -f "$root/log/current" "$root/log/previous"',
+        '    fi',
+        "    printf '%s\\n' \"$line\" >> \"$root/log/current\"",
+        '  done',
+    ])
+
+
 def wrapper(uid, su_path=None):
-    su_path = su_path or deployment.android().get("root_command", "su")
+    if type(uid) is not int or uid < 10000:
+        raise ValueError('A validated application UID is required')
+    su_path = su_path or deployment.android().get("root_command")
+    if not deployment.absolute(su_path):
+        raise ValueError('An explicit absolute trusted root executable is required')
     return f'''#!/system/bin/sh
 umask 077
-root={ROOT}
+root={q(ROOT)}
 context=$(ls -Zd "$root")
 context=${{context%% *}}
 case "$context" in u:object_r:app_data_file:s0:*) ;; *) exit 1;; esac
@@ -30,19 +50,7 @@ runtime_context=u:r:magisk:${{context#u:object_r:app_data_file:}}
 echo $$ > {PID}
 trap 'rm -f {PID}; exit 0' TERM INT EXIT
 while true; do
-  touch "$root/log/current"
-  chown {uid}:{uid} "$root/log/current"
-  chcon "$context" "$root/log/current"
-  {q(su_path)} -d -g {uid} -G 3003 -Z "$runtime_context" {uid} -s /system/bin/sh -c "exec $root/launch" 2>&1 |
-  while IFS= read -r line; do
-    if [ "$(stat -c %s "$root/log/current" 2>/dev/null || echo 0)" -ge 65536 ]; then
-      mv -f "$root/log/current" "$root/log/previous"
-      touch "$root/log/current"
-      chown {uid}:{uid} "$root/log/current"
-      chcon "$context" "$root/log/current"
-    fi
-    printf '%s\\n' "$line" >> "$root/log/current"
-  done
+  {q(su_path)} -d -g {uid} -G 3003 -Z "$runtime_context" {uid} -s /system/bin/sh -c {q(unprivileged_run())}
   sleep 5
 done
 '''

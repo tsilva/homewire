@@ -1,6 +1,7 @@
 package eu.tsilva.homewire.tv;
 
 import android.content.Context;
+import android.os.PowerManager;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -18,10 +19,14 @@ final class ApiServer implements Runnable {
         "\\{\\s*\"backlight_level\"\\s*:\\s*(0|[1-9][0-9]{0,2})\\s*,\\s*\"request_id\"\\s*:\\s*\"([a-f0-9]{32})\"\\s*\\}");
     private static final Pattern NAVIGATE = Pattern.compile(
         "\\{\\s*\"action\"\\s*:\\s*\"(up|down|left|right|select|back|home)\"\\s*,\\s*\"request_id\"\\s*:\\s*\"([a-f0-9]{32})\"\\s*\\}");
+    private static final Pattern WAKE = Pattern.compile(
+        "\\{\\s*\"request_id\"\\s*:\\s*\"([a-f0-9]{32})\"\\s*\\}");
+    private final Context context;
     private final Config config;
     private final Display display;
     private final Journal journal;
     private final NavigationJournal navigation;
+    private Journal wakeJournal;
     private volatile boolean running = true;
     private volatile SSLServerSocket listener;
     private volatile Socket active;
@@ -31,6 +36,7 @@ final class ApiServer implements Runnable {
         Failure(int code, String reason) { this.code = code; this.reason = reason; }
     }
     ApiServer(Context context, Config config) throws Exception {
+        this.context = context;
         this.config = config; display = new Display(config); journal = new Journal(context);
         navigation = new NavigationJournal(context);
     }
@@ -90,6 +96,24 @@ final class ApiServer implements Runnable {
                 journal.reconcile(level);
                 result = new JSONObject().put("request_id", id).put("applied", applied)
                     .put("verified", true).put("status", after);
+            } else if (request.path.equals("/v1/wake") && request.method.equals("GET")) {
+                boolean enabled = StandbyConnection.enabled(context);
+                boolean interactive = context.getSystemService(PowerManager.class).isInteractive();
+                if (interactive && wakeJournal != null) wakeJournal.reconcile(1);
+                result = new JSONObject().put("enabled", enabled).put("interactive", interactive)
+                    .put("model", config.model).put("fingerprint", config.fingerprint)
+                    .put("incremental", config.incremental);
+            } else if (request.path.equals("/v1/wake") && request.method.equals("POST")) {
+                if (!StandbyConnection.enabled(context)) throw new Failure(409, "standby_wake_disabled");
+                Matcher match = WAKE.matcher(new String(request.body, StandardCharsets.UTF_8));
+                if (!match.matches()) throw new Failure(400, "invalid_wake_request");
+                String id = match.group(1);
+                PowerManager power = context.getSystemService(PowerManager.class);
+                if (wakeJournal == null) wakeJournal = new Journal(context, "wake.json");
+                boolean interactive = power.isInteractive();
+                wakeJournal.record(id, 1, interactive ? 1 : 0);
+                if (!interactive) wakeScreen(power);
+                result = new JSONObject().put("request_id", id).put("accepted", true);
             } else if (request.method.equals("GET") && request.path.equals("/v1/prototype/status")) {
                 result = VisionService.status();
             } else if (request.method.equals("GET") && request.path.equals("/v1/readback")) {
@@ -110,6 +134,13 @@ final class ApiServer implements Runnable {
         byte[] bytes = result.toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > 32768) return;
         respond(socket, code, "application/json", bytes);
+    }
+    @SuppressWarnings("deprecation")  // This companion is paired to Android TV API 31.
+    private static void wakeScreen(PowerManager power) {
+        PowerManager.WakeLock wake = power.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+            "homewire-tv:screen-wake");
+        wake.acquire(2000);
     }
     private static void respond(SSLSocket socket, int code, String type, byte[] bytes) throws Exception {
         OutputStream out = socket.getOutputStream();

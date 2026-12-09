@@ -32,6 +32,7 @@ commands! {
     ("config-check", "", "", Runtime, "Validate adapter schemas/state without device I/O"),
     ("call", "TOOL JSON", "", Standard, "Use a standard capability tool from CLI"),
     ("certificate-sha256", "IP:PORT", "", Runtime, "Inspect a new TLS pin; confirm device identity"),
+    ("computer-acknowledge-shutdown", "JOURNAL EXPECTED_SHA256", "", Runtime, "Acknowledge a reviewed expired shutdown journal locally"),
     ("daemon", "SOCKET", "", Runtime, "Persistent device owner; accepts local MCP clients"),
     ("bridge", "SOCKET", "", Runtime, "MCP stdio client for a running daemon"),
     ("tv-status", "", "tv", Tool("tv_status", Empty), "Read shared outlet and both media devices"),
@@ -145,7 +146,7 @@ pub fn help() {
     print!("{OPTIONS_HELP}");
 }
 
-const OPTIONS_HELP: &str = "\nServer flags: --allow-control --legacy-tools --maintenance --schedule --light-schedule\n              --watch-meaco --watch-printers --watch-lights --watch-plugs\n--legacy-tools exposes original adapter tools.\n--maintenance permits direct power controls owned by the TV routine.\n\n--config HOME_JSON loads a version 1 unified configuration.\nLegacy Meaco JSON and per-family flags remain supported; do not mix formats.\n--adapter FAMILY=PATH loads a statically compiled adapter; may be repeated.\n--api API_JSON adds a bounded HTTPS dashboard/companion frontend to daemon.\n--watch-meaco enables independent Meaco fault monitoring.\n--connect IP:PORT overrides only the Meaco TCP destination.\nPrinter, Awair, light, plug and media configs may have connect overrides for testing.\nSchedule mode sends controls. Enable it only after disabling the two\ncorresponding Home Assistant rules. Fault monitoring sends no controls.\n";
+const OPTIONS_HELP: &str = "\nServer flags: --allow-control --legacy-tools --maintenance --schedule --light-schedule\n              --watch-meaco --watch-printers --watch-lights --watch-plugs\n--legacy-tools exposes original adapter tools.\n--maintenance permits direct power controls owned by the TV routine.\n\n--config HOME_JSON loads a version 1 unified configuration.\nLegacy Meaco JSON and per-family flags remain supported; do not mix formats.\n--adapter FAMILY=PATH loads a statically compiled adapter; may be repeated.\n--api API_JSON adds a bounded HTTPS dashboard/companion frontend to daemon.\n--require-agent-policy POLICY_JSON pins delegated MCP to immutable resource grants.\n--agent-policy-candidate OUTPUT_JSON writes a non-deployable config-check review scaffold.\n--watch-meaco enables independent Meaco fault monitoring.\n--connect IP:PORT overrides only the Meaco TCP destination.\nPrinter, Awair, light, plug and media configs may have connect overrides for testing.\nSchedule mode sends controls. Enable it only after disabling the two\ncorresponding Home Assistant rules. Fault monitoring sends no controls.\n";
 
 pub fn config_family(option: &str) -> Option<&str> {
     let family = option.strip_prefix("--")?;

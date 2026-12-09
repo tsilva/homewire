@@ -141,13 +141,16 @@ impl<'a> Equipment<'a> {
                         name == "tv_on",
                     )?
             }
-            "meaco_day" => self
+            "meaco_day" | "meaco_night" => self
                 .meaco
                 .lock()
                 .map_err(|_| error("Meaco lane failed; do not replay"))?
                 .as_mut()
                 .ok_or_else(|| error("Missing Meaco"))?
-                .execute("meaco_apply", &json!({"operation":"day"}))?,
+                .execute(
+                    "meaco_apply",
+                    &json!({"operation":if name == "meaco_day" {"day"} else {"night"}}),
+                )?,
             _ => return Err(error("Unsupported independent child routine")),
         };
         Ok(json!({"routine":name,"result":result}))

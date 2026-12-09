@@ -248,6 +248,8 @@ fn run() -> Result<()> {
     }
     let mut config_path = None;
     let mut api_path = None;
+    let mut required_agent_policy = None;
+    let mut policy_candidate = None;
     let mut adapters = Vec::new();
     let mut legacy_paths: Vec<(&str, PathBuf)> = Vec::new();
     let mut light_names = false;
@@ -265,6 +267,16 @@ fn run() -> Result<()> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--agent-policy-candidate" => {
+                policy_candidate = Some(PathBuf::from(iter.next().ok_or_else(|| {
+                    error("--agent-policy-candidate needs a private output path")
+                })?))
+            }
+            "--require-agent-policy" => {
+                required_agent_policy = Some(PathBuf::from(iter.next().ok_or_else(|| {
+                    error("--require-agent-policy needs an immutable policy path")
+                })?))
+            }
             "--watch-meaco" => watch_meaco = true,
             "--api" => {
                 api_path =
@@ -340,6 +352,17 @@ fn run() -> Result<()> {
         .iter()
         .any(|(alias, _)| *alias == raw_command);
     specification.validate(&positional)?;
+    if command == "computer-acknowledge-shutdown" {
+        if args.len() != positional.len() {
+            return Err(error("Computer shutdown acknowledgement takes no options"));
+        }
+        homewire::routine::computer::acknowledge_expired_shutdown(
+            std::path::Path::new(positional[1]),
+            positional[2],
+        )?;
+        println!("{}", json!({"acknowledged": true}));
+        return Ok(());
+    }
     if api_path.is_some() && command != "daemon" {
         return Err(error("--api requires daemon"));
     }
@@ -390,6 +413,10 @@ fn run() -> Result<()> {
             .transpose()?,
     };
     // API settings are validated for every command, but retained only by daemon.
+    let candidate_tools = api_settings
+        .as_ref()
+        .map(|s| s.delegated_tools().to_vec())
+        .unwrap_or_default();
     let api_settings = if command == "daemon" {
         api_settings
     } else {
@@ -454,7 +481,29 @@ fn run() -> Result<()> {
         next_history: Instant::now(),
     };
     app.devices.validate()?;
+    if let Some(path) = policy_candidate {
+        use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt};
+        if command != "config-check" || candidate_tools.is_empty() {
+            return Err(error(
+                "Policy candidate requires config-check and an explicit API agent tool selection",
+            ));
+        }
+        let candidate =
+            homewire::authorization::Policy::candidate(&mut app.devices, &candidate_tools)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(&serde_json::to_vec_pretty(&candidate)?)?;
+        file.write_all(b"\n")?;
+        return Ok(());
+    }
     let selection = app.devices.selection();
+    let agent_policy = required_agent_policy
+        .as_deref()
+        .map(homewire::authorization::AgentPolicy::required)
+        .unwrap_or_default();
     let options = mcp::Options {
         light_names,
         allow_control: control,
@@ -508,11 +557,17 @@ fn run() -> Result<()> {
             thread::sleep(app.wait_duration());
         },
         "daemon" => {
+            let protocol_policy = agent_policy.clone();
             let server = homewire::ipc::Server::bind_with_protocol(
                 std::path::Path::new(positional[1]),
                 move |request| {
                     if request["method"] == "homewire/api" {
-                        return homewire::api::dispatch_protocol(selection, request, control);
+                        return homewire::api::dispatch_protocol_scoped(
+                            selection,
+                            request,
+                            control,
+                            &protocol_policy,
+                        );
                     }
                     let no_device_call =
                         |_: &str, _: &Value| Err(error("Device calls belong to the owner"));
@@ -558,7 +613,12 @@ fn run() -> Result<()> {
                 for served in 0..homewire::ipc::DEVICE_QUEUE_CAPACITY {
                     if let Err(e) = stream.exchange(|request| {
                         if request["method"] == "homewire/api" {
-                            return homewire::api::dispatch(&mut app.devices, request, control);
+                            return homewire::api::dispatch_scoped(
+                                &mut app.devices,
+                                request,
+                                control,
+                                &agent_policy,
+                            );
                         }
                         if legacy_tools {
                             mcp::handle_selected(request, selection, options, |name, args| {

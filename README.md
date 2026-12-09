@@ -56,4 +56,9 @@ for credentials. There is no automatic discovery.
 For supported hardware, see [devices](docs/devices.md). For rooted Android,
 see [battery guard setup](docs/android.md#battery-guard).
 
+[TCL and outlet setup](docs/configuration.md#tcl-and-outlet) covers verified
+shutdown, the optional cold start from verified standby, and zero-load cutoff
+for dedicated metered outlets.
+Homewire skips the shutdown key if the TV reports standby during preparation.
+
 [Homewire operation and device setup](docs/homewire-guide.md).

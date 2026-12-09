@@ -100,16 +100,23 @@ and absolute wake/sleep. The TV workflow composes those adapters and a shared pl
 ## Android daemon deployments
 
 For Android daemon builds, deployments, verification and rollback, use
-`$homewire_deploy-android`. It covers frozen source, versioned binaries, preserved
+[$homewire_deploy-android](.agents/skills/homewire_deploy-android/SKILL.md). It covers frozen source, versioned binaries, preserved
 private configuration/state and plan-only verification. Loading or updating the
 skill does not authorize a deployment or device-changing tests.
 
 ## TCL companion releases
 
 For TCL companion builds, deployments, verification or recovery, use
-`$homewire_build-release`.
+[$homewire_build-release](.agents/skills/homewire_build-release/SKILL.md).
 It uses `companion/tv/release.py`, the protected `.local/tv-release.json` bindings,
 and the [release guide](companion/tv/README.md#one-command-releases).
 An explicit build-and-deploy request authorizes the normal update checks;
 reboot verification remains opt-in for the current run.
 
+## Android battery guard qualification
+
+For supervised battery cutoff, charger reconnect and reboot-recovery qualification,
+use [$homewire_qualify-battery-guard](.agents/skills/homewire_qualify-battery-guard/SKILL.md).
+Its evidence helper is read-only; phone controls and message tests retain their
+separate authorization boundaries. Preserve fault records, approved alerts and
+qualified hardware bindings. Software qualification does not establish battery health.

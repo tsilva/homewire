@@ -208,6 +208,30 @@ fn already_correct_day_is_idempotent() -> Result<()> {
     Ok(())
 }
 #[test]
+fn scheduled_day_then_wake_day_does_not_replay_sleep_or_purification_commands() -> Result<()> {
+    let mut fake = Fake::new("sleep", true);
+    fake.base = "purify".into();
+    let mut memory = Memory::default();
+    assert!(apply(&mut fake, Operation::Day, &mut memory, |_| Ok(()))?.changed);
+    assert_eq!(
+        fake.commands,
+        vec![
+            Action::Mode("sleep".into()),
+            Action::Humidity(50),
+            Action::Mode("manual".into())
+        ]
+    );
+    fake.commands.clear();
+    assert!(
+        !apply(&mut fake, Operation::Day, &mut memory, |_| panic!(
+            "Matching day state must not be persisted again"
+        ))?
+        .changed
+    );
+    assert!(fake.commands.is_empty());
+    Ok(())
+}
+#[test]
 fn off_is_verified_and_repeated_off_is_a_noop() -> Result<()> {
     let mut fake = Fake::new("manual", true);
     let mut memory = Memory::default();

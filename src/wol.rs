@@ -42,7 +42,7 @@ pub struct Target<'a> {
     pub verified: bool,
 }
 impl Target<'_> {
-    fn id(self) -> String {
+    pub(crate) fn id(self) -> String {
         format!("{}.{}", self.device.family.as_str(), self.name)
     }
     fn matches(self, id: &str) -> bool {
@@ -143,7 +143,7 @@ const LIST: Tool = Tool {
 };
 const WAKE: Tool = Tool {
     name: "wake_on_lan",
-    description: "Wake one device returned by wake_list. Generic targets send one magic packet and report verified:false; adapter targets retain identity checks and verification. TV-owned power requires maintenance. Never automatically replay an uncertain wake.",
+    description: "Wake one specific device returned by wake_list. Use routine_run for routine-owned PC or TV power; direct wake of those targets requires explicit maintenance. Generic targets send one magic packet and report verified:false. Other adapters apply their own identity and verification checks. Never automatically replay an uncertain wake.",
     input: Input::Named {
         key: "device",
         extra: None,

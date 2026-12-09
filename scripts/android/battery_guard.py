@@ -12,6 +12,7 @@ from ultrasleep import Phone as ManagedPhone, absolute
 SOURCE = Path(__file__).with_name('battery')
 STATE = '/data/adb/homewire-battery'
 BOOT = '/data/adb/service.d/homewire-battery.sh'
+FLASH_LIMIT = '/sys/module/mmi_pl_chg_manager/parameters/param_flashc_cc_max_ua'
 EVENTS = ('paused', 'critical', 'control', 'recovery', 'low', 'test')
 
 
@@ -20,16 +21,47 @@ def load(path):
     if path.stat().st_mode & 0o077 or path.stat().st_size > 8192:
         raise ValueError('Private battery profile must be owner-only and at most 8192 bytes')
     value = json.loads(path.read_text())
-    required = {'ssh', 'su', 'prefix'}
-    optional = {'telegram_config', 'telegram_section', 'chat_id'}
+    required = {'ssh', 'su', 'prefix', 'current_path', 'charging_current_sign', 'charge_counter_path', 'extra_controls'}
+    optional = {'telegram_config', 'telegram_section', 'chat_id', 'votable_cutoffs', 'flash_charge_current_limit_ua'}
     if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - optional:
         raise ValueError('Invalid battery profile fields')
     if not isinstance(value['ssh'], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', value['ssh']):
         raise ValueError('Expected a managed SSH client alias')
     for key in ('su', 'prefix'):
         absolute(value[key])
-    if optional & value.keys():
-        if not optional <= value.keys():
+    for key, attribute in [('current_path', 'current_now'), ('charge_counter_path', 'charge_counter')]:
+        if not isinstance(value[key], str) or not re.fullmatch(r'/sys/class/power_supply/[A-Za-z0-9_-]+/' + attribute, value[key]):
+            raise ValueError('Expected an explicitly qualified battery measurement path')
+    if type(value['charging_current_sign']) is not int or value['charging_current_sign'] not in (-1, 1):
+        raise ValueError('Qualify the current sensor polarity: +1 or -1 means charging')
+    if 'flash_charge_current_limit_ua' in value:
+        limit = value['flash_charge_current_limit_ua']
+        if type(limit) is not int or not 100000 <= limit <= 2000000:
+            raise ValueError('Qualify a vendor flash-charge current cap between 100000 and 2000000 microamps')
+    controls = value['extra_controls']
+    if not isinstance(controls, list) or not 1 <= len(controls) <= 8:
+        raise ValueError('Declare one to eight independently qualified charging gates')
+    seen = set()
+    for control in controls:
+        if (not isinstance(control, dict) or set(control) != {'path', 'inhibit', 'release'}
+                or not isinstance(control['path'], str)
+                or not re.fullmatch(r'/sys/class/power_supply/[A-Za-z0-9_-]+/(?:charging_enabled|battery_charging_enabled|parallel_disable)', control['path'])
+                or control['path'] in seen
+                or type(control['inhibit']) is not int or control['inhibit'] not in (0, 1)
+                or (control['release'] is not None and (type(control['release']) is not int
+                    or control['release'] != 1 - control['inhibit']))):
+            raise ValueError('Invalid or duplicate charging gate; null release means inhibit only')
+        seen.add(control['path'])
+    if not any(c['release'] is not None for c in controls):
+        raise ValueError('At least one additional reversible charging gate is required')
+    votables = value.get('votable_cutoffs', [])
+    if (not isinstance(votables, list) or len(votables) > 2
+            or any(not isinstance(v, str) or v not in ('CHG_DISABLE', 'PL_DISABLE') for v in votables)
+            or len(set(votables)) != len(votables)):
+        raise ValueError('Only explicitly qualified boolean disable votables are supported')
+    notifications = {'telegram_config', 'telegram_section', 'chat_id'}
+    if notifications & value.keys():
+        if not notifications <= value.keys():
             raise ValueError('Supply all notification references together')
         absolute(value['telegram_config'])
         if not re.fullmatch(r'\[channels\.telegram\.[A-Za-z0-9_-]+\]', value['telegram_section']):
@@ -37,6 +69,32 @@ def load(path):
         if not isinstance(value['chat_id'], str) or not re.fullmatch(r'-?[0-9]{1,20}', value['chat_id']):
             raise ValueError('Expected one explicit Telegram recipient')
     return value
+
+
+def hardware_header(profile):
+    lines = [f'#define CURRENT_SENSOR {json.dumps(profile["current_path"])}',
+             f'#define COUNTER_SENSOR {json.dumps(profile["charge_counter_path"])}',
+             f'#define CURRENT_CHARGE_SIGN {profile["charging_current_sign"]}',
+             f'#define FLASH_CURRENT_LIMIT_UA {profile.get("flash_charge_current_limit_ua", 0)}',
+             'static const struct control controls[] = {']
+    for c in profile['extra_controls']:
+        release = -1 if c['release'] is None else c['release']
+        lines.append(f'    {{{json.dumps(c["path"])}, {c["inhibit"]}, {release}}},')
+    lines.extend(['    {NULL, 0, -1}', '};', 'static const char *const votables[] = {'])
+    lines.extend('    ' + json.dumps(name) + ',' for name in profile.get('votable_cutoffs', []))
+    return ('\n'.join(lines) + '\n    NULL\n};\n').encode()
+
+
+def cutoff_fallback(profile):
+    # Attempt every restriction even when one node fails; never release a gate.
+    controls = [{'path': '/sys/class/power_supply/battery/input_suspend', 'inhibit': 1}, *profile['extra_controls']]
+    parts = []
+    for name in profile.get('votable_cutoffs', []):
+        base = '/sys/kernel/debug/pmic-votable/' + name
+        # Do not activate a zero-valued override if setting its restrictive value fails.
+        parts.append(f'(echo 1 > {base}/force_val && echo 1 > {base}/force_active) 2>/dev/null || true')
+    parts.extend(f'(echo {c["inhibit"]} > {shlex.quote(c["path"])}) 2>/dev/null || true' for c in controls)
+    return '; '.join(parts)
 
 
 def notifier(profile, release):
@@ -58,6 +116,7 @@ class Phone(ManagedPhone):
         p = self.profile
         files = {'battery/guard.c': (SOURCE / 'guard.c').read_bytes(),
                  'battery/notify.c': (SOURCE / 'notify.c').read_bytes(),
+                 'battery/control_config.h': hardware_header(p),
                  'telegram_credentials.h': (SOURCE.parent / 'telegram_credentials.h').read_bytes()}
         digest = hashlib.sha256(b''.join(name.encode() + b'\0' + data for name, data in sorted(files.items()))
                                 + json.dumps(p, sort_keys=True).encode() + Path(__file__).read_bytes()).hexdigest()[:20]
@@ -77,10 +136,10 @@ class Phone(ManagedPhone):
         if not uid.isdecimal() or int(uid) < 10000 or not re.fullmatch(r'u:object_r:app_data_file:s0:c[0-9]+(?:,c[0-9]+){1,3}', context):
             raise ValueError('Expected an application-owned compiler installation')
         work = p['prefix'] + '/tmp/homewire-battery-' + digest
-        self.root(f'mkdir -p {work}/battery; cp {release}/battery/*.c {work}/battery/; cp {release}/telegram_credentials.h {work}/; '
+        self.root(f'mkdir -p {work}/battery; cp {release}/battery/*.c {release}/battery/control_config.h {work}/battery/; cp {release}/telegram_credentials.h {work}/; '
                   f'chown -R {uid}:{uid} {work}; chmod 700 {work}; chcon -R {shlex.quote(context)} {work}')
         build = (f'export PATH={p["prefix"]}/bin:/system/bin; '
-                 f'clang -std=c11 -O2 -Wall -Wextra -Werror {work}/battery/guard.c -o {work}/guard && '
+                 f'clang -std=c11 -O2 -Wall -Wextra -Werror -DBATTERY_CONFIG_HEADER=\'"control_config.h"\' {work}/battery/guard.c -o {work}/guard && '
                  f'clang -std=c11 -O2 -Wall -Wextra -Werror -I{p["prefix"]}/include {work}/battery/notify.c '
                  f'-L{p["prefix"]}/lib -Wl,-rpath,{p["prefix"]}/lib -lcrypto -o {work}/notify')
         owner = (shlex.quote(p['su']) + f' -d -g {uid} -G 3003 -Z '
@@ -97,7 +156,7 @@ class Phone(ManagedPhone):
         if 'chat_id' in p:
             self.put(release + '/chat-id', (p['chat_id'] + '\n').encode())
             extra = ' chat-id'
-        self.root(f'cd {release}; sha256sum guard notify battery/guard.c battery/notify.c telegram_credentials.h notify.sh notification-binding.json{extra} > SHA256SUMS; chmod 600 SHA256SUMS; ./guard --sample')
+        self.root(f'cd {release}; sha256sum guard notify battery/guard.c battery/notify.c battery/control_config.h telegram_credentials.h notify.sh notification-binding.json{extra} > SHA256SUMS; chmod 600 SHA256SUMS; ./guard --sample')
         self.put(STATE + '/staged', (release + '\n').encode())
         print('Staged battery guard:', digest)
 
@@ -118,6 +177,10 @@ class Phone(ManagedPhone):
     def install(self):
         release = self.release()
         self.root(f'cd {release}; sha256sum -c SHA256SUMS >/dev/null; ./guard --sample >/dev/null')
+        if 'flash_charge_current_limit_ua' in self.profile:
+            existing = self.root('cat ' + FLASH_LIMIT).strip()
+            if not existing.isdecimal() or not 0 <= int(existing) <= 20000000:
+                raise RuntimeError('Qualified vendor flash-charge current parameter is unavailable')
         previous = self.root(f'if [ -f {STATE}/active ]; then cat {STATE}/active; fi').strip()
         if previous:
             if not re.fullmatch(re.escape(STATE) + '/releases/[0-9a-f]{20}', previous):
@@ -127,7 +190,7 @@ class Phone(ManagedPhone):
         wrapper = (f'#!/system/bin/sh\nset -eu\numask 077\ncd {release}\n'
                    # Fail closed even if release integrity is damaged.
                    f'if ! sha256sum -c SHA256SUMS >/dev/null 2>&1; then echo integrity > {STATE}/held; '
-                   'echo 1 > /sys/class/power_supply/battery/input_suspend; exit 1; fi\n'
+                   + cutoff_fallback(self.profile) + '; exit 1; fi\n'
                    f'exec ./guard --supervise {STATE} {release}/notify.sh\n')
         if previous and previous != release:
             self.root(f'cp -p {BOOT} {STATE}/previous-boot.sh')
@@ -145,7 +208,20 @@ class Phone(ManagedPhone):
             raise RuntimeError('Battery guard process identity did not verify')
         if self.root('cat /sys/class/power_supply/battery/input_suspend').strip() != '1':
             raise RuntimeError('Input suspend did not stay asserted after startup cutoff')
-        self.put(release + '/validated', b'Fresh worker identity and settled input-suspend readback verified.\n')
+        if not value.get('valid') or not value.get('measured'):
+            raise RuntimeError('Independent battery measurements did not verify')
+        for control in self.profile['extra_controls']:
+            if self.root('cat ' + shlex.quote(control['path'])).strip() != str(control['inhibit']):
+                raise RuntimeError('An additional charging gate did not stay inhibited')
+        for name in self.profile.get('votable_cutoffs', []):
+            base = '/sys/kernel/debug/pmic-votable/' + name
+            if self.root(f'cat {base}/force_val {base}/force_active').split() != ['1', '1']:
+                raise RuntimeError('A kernel disable override did not stay asserted')
+        if 'flash_charge_current_limit_ua' in self.profile:
+            actual = self.root('cat ' + FLASH_LIMIT).strip()
+            if not actual.isdecimal() or not 0 < int(actual) <= self.profile['flash_charge_current_limit_ua']:
+                raise RuntimeError('Vendor flash-charge current cap did not verify')
+        self.put(release + '/validated', b'Worker identity, measurement availability and startup gate readbacks verified. Connected-charger cutoff still requires physical qualification.\n')
         self.put(STATE + '/active', (release + '\n').encode())
         self.status()
         print('Installed; notification delivery requires separately approved message files.')

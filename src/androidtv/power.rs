@@ -56,6 +56,8 @@ pub(super) struct Outcome {
     command_sent: Option<bool>,
     wake_packet_sent: bool,
     cast_command_sent: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    tcp_unreachable: bool,
     status: Option<Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -71,6 +73,7 @@ impl Outcome {
             command_sent: Some(false),
             wake_packet_sent: false,
             cast_command_sent: Some(false),
+            tcp_unreachable: false,
             status: None,
             error: None,
         }
@@ -88,6 +91,9 @@ impl Outcome {
     }
 }
 fn unavailable(failure: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    let failure = failure
+        .downcast_ref::<super::ConnectError>()
+        .map_or(failure, |e| e.0.as_ref());
     failure.downcast_ref::<std::io::Error>().is_some_and(|e| {
         matches!(
             e.kind(),
@@ -103,6 +109,29 @@ fn unavailable(failure: &(dyn std::error::Error + Send + Sync + 'static)) -> boo
         )
     })
 }
+fn tcp_unreachable(failure: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    failure
+        .downcast_ref::<super::ConnectError>()
+        .and_then(|e| e.0.downcast_ref::<std::io::Error>())
+        .is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::NetworkUnreachable
+            )
+        })
+}
+
+pub(super) fn standby<const TCL: bool>(manager: &RemoteManager<TCL>) -> Result<bool> {
+    let config = &manager.config;
+    let deadline = Instant::now() + Duration::from_secs(config.timeout_seconds);
+    match config.remote::<TCL>(deadline) {
+        Ok(remote) => Ok(remote.status.as_ref().is_some_and(|status| !status.power)),
+        Err(failure) if unavailable(failure.as_ref()) => Ok(false),
+        Err(failure) => Err(failure),
+    }
+}
 
 pub(super) fn apply<const TCL: bool>(
     manager: &mut RemoteManager<TCL>,
@@ -110,8 +139,48 @@ pub(super) fn apply<const TCL: bool>(
 ) -> Result<Value> {
     let mut result = Outcome::new(power);
     let timeout = Duration::from_secs(manager.config.timeout_seconds);
+    if let Some(companion) = manager
+        .config
+        .companion
+        .as_ref()
+        .filter(|c| power && c.wake_screen)
+    {
+        let host = manager.config.host;
+        let model = manager
+            .config
+            .model
+            .as_deref()
+            .expect("validated TCL model");
+        match companion.wake_state(host, model) {
+            Ok(interactive) => return companion_wake(manager, result, interactive),
+            // This read-only request sent no control. Normal network wake is
+            // still available when the companion transport cannot be reached.
+            Err(failure) if unavailable(failure.as_ref()) => {}
+            Err(failure) => return Err(failure),
+        }
+    }
     let mut recorded = false;
-    let first = manager.config.remote::<TCL>(Instant::now() + timeout);
+    let started = Instant::now();
+    let mut first = manager.config.remote::<TCL>(started + timeout);
+    let mut only_tcp_unreachable = first.as_ref().is_err_and(|e| tcp_unreachable(e.as_ref()));
+    if !power {
+        // A sleeping network stack can drop the initial connection. These
+        // reads precede every control and attempt record; no key is replayed.
+        let deadline = started + timeout.max(Duration::from_secs(manager.config.verify_seconds));
+        while first.as_ref().is_err_and(|e| unavailable(e.as_ref())) && Instant::now() < deadline {
+            result.phase = "connect_recovery";
+            std::thread::sleep(
+                Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
+            );
+            if Instant::now() >= deadline {
+                break;
+            }
+            first = manager
+                .config
+                .remote::<TCL>(deadline.min(Instant::now() + timeout));
+            only_tcp_unreachable &= first.as_ref().is_err_and(|e| tcp_unreachable(e.as_ref()));
+        }
+    }
     if power && manager.config.cast_wake.is_some() {
         match first {
             Ok(mut remote) if remote.status.as_ref().is_some_and(|s| s.power) => {
@@ -139,6 +208,7 @@ pub(super) fn apply<const TCL: bool>(
         Ok(remote) => remote,
         Err(failure) if unavailable(failure.as_ref()) => {
             let Some(wake) = manager.config.wake.as_ref().filter(|_| power) else {
+                result.tcp_unreachable = !power && only_tcp_unreachable;
                 return result.failure(failure.as_ref());
             };
             // No power key has been attempted. Persist the logical on operation
@@ -194,8 +264,19 @@ pub(super) fn apply<const TCL: bool>(
         return result.confirmed(remote.status.take());
     }
     result.phase = "prepare";
-    if let Err(failure) = remote.prepare_control::<TCL>(Instant::now() + timeout) {
+    if let Err(failure) = remote.prepare_control_until::<TCL>(Instant::now() + timeout, Some(power))
+    {
         return result.failure(failure.as_ref());
+    }
+    // Readiness can consume a newer power report. A stale on reading would
+    // make the power toggle wake a TV that has already entered standby.
+    if remote
+        .status
+        .as_ref()
+        .is_some_and(|status| status.power == power)
+    {
+        guard.confirmed(power)?;
+        return result.confirmed(remote.status.take());
     }
     if !recorded {
         guard.record_attempt(power)?;
@@ -218,13 +299,127 @@ pub(super) fn apply<const TCL: bool>(
         .stream
         .sock
         .set_deadline(Instant::now() + Duration::from_secs(manager.config.verify_seconds));
-    // Verification stays on this session. Never reconnect or replay a key.
+    // Never replay the key. A lost power notification may be reconciled
+    // through fresh, pinned read-only sessions after this session fails.
     if let Err(failure) = remote.until(|r| r.status.as_ref().is_some_and(|s| s.power == power)) {
+        if TCL && unavailable(failure.as_ref()) {
+            drop(remote);
+            return recheck_power(&manager.config, guard, result, power, failure.as_ref());
+        }
         return result.failure(failure.as_ref());
     }
     guard.confirmed(power)?;
     result.confirmed(remote.status.take())
 }
+
+fn companion_wake<const TCL: bool>(
+    manager: &mut RemoteManager<TCL>,
+    mut result: Outcome,
+    interactive: bool,
+) -> Result<Value> {
+    let config = &manager.config;
+    let companion = config.companion.as_ref().expect("configured TCL companion");
+    let guard = manager.shutdown_guard.as_mut().expect("TCL power guard");
+    result.phase = "companion_wake";
+    let mut write_failure = None;
+    if !interactive {
+        guard.record_attempt(true)?;
+        result.command_sent = None;
+        result.applied = true;
+        result.outcome = "unknown";
+        match companion.wake_once(config.host) {
+            Ok(()) => result.command_sent = Some(true),
+            Err(failure) => write_failure = Some(failure),
+        }
+    }
+    result.phase = "companion_verify";
+    let report = write_failure.as_ref().map_or_else(
+        || "No power-on report after companion wake".into(),
+        ToString::to_string,
+    );
+    // Never replay the companion request or substitute a toggle after it.
+    // Only the pinned Android TV Remote power report can complete the attempt.
+    recheck_power(config, guard, result, true, &report)
+}
+
+fn recheck_power(
+    config: &super::Config,
+    guard: &mut super::ShutdownGuard,
+    result: Outcome,
+    power: bool,
+    original_failure: &dyn std::fmt::Display,
+) -> Result<Value> {
+    let deadline = Instant::now() + Duration::from_secs(config.verify_seconds);
+    let timeout = Duration::from_secs(config.timeout_seconds);
+    let mut last_failure = "no fresh power report".to_owned();
+    let mut observed_opposite = false;
+    let target = if power { "on" } else { "off" };
+    while Instant::now() < deadline {
+        // Opening a session validates the existing certificate pin and live
+        // model/vendor, then requires an explicit power report. No wake packet,
+        // power key or replacement identity is allowed on this recovery path.
+        match config.remote::<true>(deadline.min(Instant::now() + timeout)) {
+            Ok(mut remote) => {
+                if remote
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.power == power)
+                {
+                    guard.confirmed(power)?;
+                    return result.confirmed(remote.status.take());
+                }
+                observed_opposite = true;
+                remote
+                    .stream
+                    .sock
+                    .set_deadline(deadline.min(Instant::now() + Duration::from_secs(2)));
+                match remote.until(|r| {
+                    r.status
+                        .as_ref()
+                        .is_some_and(|status| status.power == power)
+                }) {
+                    Ok(()) => {
+                        guard.confirmed(power)?;
+                        return result.confirmed(remote.status.take());
+                    }
+                    Err(failure) if unavailable(failure.as_ref()) => {
+                        last_failure = format!("waiting for power {target} failed: {failure}");
+                    }
+                    Err(failure) => return result.failure(failure.as_ref()),
+                }
+            }
+            Err(failure) if unavailable(failure.as_ref()) => {
+                let stage = if failure.downcast_ref::<super::ConnectError>().is_some() {
+                    "TCP reconnect"
+                } else {
+                    "remote session or initial power read"
+                };
+                last_failure = format!("{stage} failed: {failure}");
+            }
+            // Authentication, identity and protocol failures remain failures.
+            Err(failure) => return result.failure(failure.as_ref()),
+        }
+        std::thread::sleep(
+            Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    let observed = if observed_opposite {
+        if power {
+            "last confirmed TV power off"
+        } else {
+            "last confirmed TV power on"
+        }
+    } else {
+        "no confirmed TV power during recheck"
+    };
+    let operation = if power { "Wake" } else { "Shutdown" };
+    result.failure(&format!(
+        "{operation} notification failed ({original_failure}); {observed}; pinned recheck ended: {last_failure}"
+    ))
+}
+
+#[cfg(test)]
+mod tests;
 
 pub(super) fn cast_wake<const TCL: bool>(
     manager: &mut RemoteManager<TCL>,

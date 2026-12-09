@@ -40,6 +40,32 @@ pub struct Manager {
     _lock: crate::config::FileLock,
 }
 impl Manager {
+    pub(crate) fn effects(
+        &self,
+        devices: &Devices,
+        pc: bool,
+        kitchen: bool,
+    ) -> Result<Vec<String>> {
+        let mut effects = Vec::new();
+        for step in self.steps(pc, kitchen) {
+            match step {
+                Step::Routine { name } => {
+                    effects.extend(super::effects(devices, name, true, true)?)
+                }
+                Step::Group { group } => {
+                    effects.extend(crate::authorization::group_effects(devices, group)?)
+                }
+                Step::Printer { entity, outlet } => {
+                    effects.push(crate::authorization::entity_effect(devices, entity)?);
+                    effects.push(crate::authorization::entity_effect(devices, outlet)?);
+                }
+                Step::Outlet { entity } | Step::Light { entity } => {
+                    effects.push(crate::authorization::entity_effect(devices, entity)?)
+                }
+            }
+        }
+        Ok(effects)
+    }
     pub(crate) fn open(source: &Source<'_>, name: &str) -> Result<Self> {
         let settings: Settings = source.decode()?;
         validate_settings(&settings, name)?;
@@ -79,11 +105,15 @@ impl Manager {
                         || match name.as_str() {
                             "tv_off" => devices.tcl_routine.is_none(),
                             "computer_off" => devices.computer_routine.is_none(),
+                            "meaco_night" => !devices
+                                .meaco
+                                .as_ref()
+                                .is_some_and(|m| m.has_preset(super::meaco::Operation::Night)),
                             _ => true,
                         }
                     {
                         return Err(error(
-                            "Shutdown list requires unique configured verified TV/PC routines",
+                            "Shutdown list requires unique configured TV/PC routines or a Meaco night preset",
                         ));
                     }
                     if name == "tv_off" {
@@ -92,7 +122,7 @@ impl Manager {
                             .as_ref()
                             .ok_or_else(|| error("Missing TV routine"))?
                             .validate(devices)?;
-                    } else {
+                    } else if name == "computer_off" {
                         devices
                             .computer_routine
                             .as_ref()
@@ -173,7 +203,10 @@ fn validate_settings(settings: &Settings, name: &str) -> Result<()> {
         || name == "sleep"
             && (!settings.optional_pc.is_empty() || !settings.optional_kitchen.is_empty())
         || all.clone().any(|step| match step {
-            Step::Routine { name } => !matches!(name.as_str(), "tv_off" | "computer_off"),
+            Step::Routine { name: child } => {
+                !matches!(child.as_str(), "tv_off" | "computer_off")
+                    && !(name == "sleep" && child == "meaco_night")
+            }
             Step::Outlet { entity } => entity.is_empty() || entity.len() > 96,
             Step::Light { entity } => entity.is_empty() || entity.len() > 96,
             Step::Group { group } => group.is_empty() || group.len() > 96,
@@ -193,7 +226,7 @@ fn validate_settings(settings: &Settings, name: &str) -> Result<()> {
                     .any(|s| !matches!(s,Step::Routine{name} if name=="computer_off")))
     {
         return Err(error(
-            "Invalid explicit shutdown list: 1–16 off-only steps; leave_house PC must be optional_pc; sleep has no optional lists",
+            "Invalid explicit shutdown list: 1–16 shutdown steps; sleep may include meaco_night and has no optional lists; leave_house PC must be optional_pc",
         ));
     }
     Ok(())
@@ -312,12 +345,16 @@ fn run_step(step: &Step, control: &mut impl Control) -> Result<Value> {
             let reply = control.routine(name)?;
             let confirmed = if name == "computer_off" {
                 reply["result"]["completed"] == true && reply["result"]["outlet_power"] == false
+            } else if name == "meaco_night" {
+                reply["result"]["operation"] == "night"
+                    && reply["result"]["state"]["power"] == true
+                    && reply["result"]["changed"].is_boolean()
             } else {
                 reply["result"]["verified"] == true
             };
             if !confirmed {
                 return Err(error(
-                    "Device shutdown was not verified; its outlet remains governed by the child routine",
+                    "Child routine did not confirm its requested outcome; no replay",
                 ));
             }
             Ok(reply)
@@ -425,6 +462,49 @@ mod tests {
                 entity: "switch.heater".into(),
             },
         ]
+    }
+    #[test]
+    fn night_preset_requires_its_actual_result_and_failure_does_not_stop_siblings() {
+        struct Night(Value);
+        impl Control for Night {
+            fn routine(&mut self, _: &str) -> Result<Value> {
+                Ok(self.0.clone())
+            }
+            fn outlet(&mut self, _: &str) -> Result<bool> {
+                Ok(false)
+            }
+            fn cutoff(&mut self, _: &str) -> Result<()> {
+                panic!("already off")
+            }
+            fn printer(&mut self, _: &str) -> Result<Value> {
+                panic!("no printer")
+            }
+        }
+        let night = Step::Routine {
+            name: "meaco_night".into(),
+        };
+        for changed in [false, true] {
+            run_step(&night,&mut Night(json!({"result":{"operation":"night","changed":changed,"state":{"power":true,"mode":"sleep"}}}))).expect("verified preset");
+        }
+        for result in [
+            json!({"verified":true}),
+            json!({"operation":"day","changed":true,"state":{"power":true}}),
+            json!({"operation":"night","changed":true,"state":{"power":false}}),
+        ] {
+            assert!(run_step(&night, &mut Night(json!({"result":result}))).is_err());
+        }
+        let steps = [
+            night,
+            Step::Outlet {
+                entity: "switch.sample".into(),
+            },
+        ];
+        let result = sequence(steps.iter(), |step| {
+            run_step(step, &mut Night(json!({"result":{"verified":true}})))
+        });
+        assert_eq!(result["completed"], false);
+        assert_eq!(result["steps"][0]["completed"], false);
+        assert_eq!(result["steps"][1]["completed"], true);
     }
     #[test]
     fn partial_group_retains_member_results_and_does_not_skip_independent_steps() {

@@ -39,7 +39,15 @@ fn known_targets_are_discoverable_and_mcp_sends_once_only_with_permission() -> R
         .expect("reply");
         let tools = listed["result"]["tools"].as_array().expect("tools");
         assert!(tools.iter().any(|v| v["name"] == "wake_list"));
-        assert_eq!(tools.iter().any(|v| v["name"] == "wake_on_lan"), allow);
+        let wake = tools.iter().find(|v| v["name"] == "wake_on_lan");
+        assert_eq!(wake.is_some(), allow);
+        if let Some(wake) = wake {
+            let description = wake["description"].as_str().expect("wake description");
+            assert!(description.contains("routine_run for routine-owned PC or TV power"));
+            assert!(
+                description.contains("direct wake of those targets requires explicit maintenance")
+            );
+        }
     }
     let denied = mcp::handle_entities(
         request("wake_on_lan", json!({"device":"wol.pc"})),

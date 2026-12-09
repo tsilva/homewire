@@ -9,11 +9,16 @@ import org.json.JSONObject;
 /** Bounded durable replay history and one conservative pending control guard. */
 final class Journal {
     private final Context context;
+    private final String filename;
     private JSONObject state;
     Journal(Context context) throws Exception {
+        this(context, "controls.json");
+    }
+    Journal(Context context, String filename) throws Exception {
         this.context = context;
-        if (Config.file(context, "controls.json").getBaseFile().exists()) {
-            try (InputStream in = Config.file(context, "controls.json").openRead()) {
+        this.filename = filename;
+        if (Config.file(context, filename).getBaseFile().exists()) {
+            try (InputStream in = Config.file(context, filename).openRead()) {
                 state = new JSONObject(new String(Config.bounded(in, 4096), StandardCharsets.UTF_8));
             }
             JSONArray ids = state.getJSONArray("ids");
@@ -48,8 +53,8 @@ final class Journal {
         JSONObject updated = new JSONObject().put("ids", next);
         if (current != level) updated.put("pending", new JSONObject().put("level", level).put("at", System.currentTimeMillis()));
         // Persist before the caller can send any device-changing operation.
-        Config.save(Config.file(context, "controls.json"), updated);
+        Config.save(Config.file(context, filename), updated);
         state = updated;
     }
-    private void save() throws Exception { Config.save(Config.file(context, "controls.json"), state); }
+    private void save() throws Exception { Config.save(Config.file(context, filename), state); }
 }

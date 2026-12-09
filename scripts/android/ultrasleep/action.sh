@@ -30,6 +30,39 @@ wait_dead() {
         n=$((n+1)); sleep .1
     done
 }
+isolated_signal() {
+    action=$1 pid=$2 born=$3 uid=$4 exe=$5 bootstrap=$6 context=$7 helper=$8
+    case "$pid:$born:$uid" in *[!0-9:]*|:*|*::*|*:) return 1;; esac
+    # The immutable bootstrap changes UID/context/capabilities before the
+    # registered helper rechecks exe/start ticks and signals. Root never sends
+    # a signal using a service-owned PID, including across PID-reuse races.
+    "$bootstrap" --protocol-version 1 --uid "$uid" --context "$context" -- \
+        "$helper" signal --pid "$pid" --start-ticks "$born" --executable "$exe" --action "$action"
+}
+snapshot_isolated() {
+    : > "$STATE/snapshot.new/isolated"
+    [ -f "$here/isolated-processes" ] || return 0
+    while IFS='|' read -r uid exe bootstrap context helper; do
+        for proc in /proc/[0-9]*; do
+            [ "$(readlink "$proc/exe" 2>/dev/null || true)" = "$exe" ] || continue
+            actual_uid=$(awk '/^Uid:/ {print $2}' "$proc/status")
+            [ "$actual_uid" = "$uid" ] || return 1
+            born=$(awk '{sub(/^.*\) /, ""); print $20}' "$proc/stat")
+            case "$born" in ''|*[!0-9]*) return 1;; esac
+            printf '%s|%s|%s|%s|%s|%s|%s\n' "${proc##*/}" "$born" "$uid" "$exe" "$bootstrap" "$context" "$helper" >> "$STATE/snapshot.new/isolated"
+        done
+    done < "$here/isolated-processes"
+}
+signal_isolated() {
+    if [ ! -f "$txn/isolated" ]; then
+        [ ! -s "$here/isolated-processes" ] || return 1
+        return 0
+    fi
+    while IFS='|' read -r pid born uid exe bootstrap context helper; do
+        [ -d "/proc/$pid" ] || continue
+        isolated_signal "$1" "$pid" "$born" "$uid" "$exe" "$bootstrap" "$context" "$helper" || return 1
+    done < "$txn/isolated"
+}
 termux() {
     "$SU" -d -g "$APP_UID" -G 3003 -Z "$APP_CONTEXT" "$APP_UID" -s /system/bin/sh -c \
         "export PREFIX='$PREFIX'; export PATH='$PREFIX/bin:/system/bin'; $1"
@@ -90,6 +123,7 @@ leave() {
         done
         echo discarded > "$STATE/telegram-resume"
     fi
+    signal_isolated resume || return 1
     while IFS='|' read -r pid exe born; do
         if [ "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" = "$exe" ] &&
            [ "$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null || true)" = "$born" ]; then kill -CONT "$pid"; fi
@@ -141,6 +175,7 @@ enter() {
         printf '%s|%s|%s|%s\n' "$pid" "$pidfile" "$marker" "$launcher" >> "$STATE/snapshot.new/units"
     done < "$here/units"
     snapshot_services
+    snapshot_isolated || return 1
     : > "$STATE/snapshot.new/frozen"
     while IFS= read -r exe; do
         for proc in /proc/[0-9]*; do
@@ -162,6 +197,7 @@ enter() {
         if identity "$pid" "$HOMEWIRE/current/homewire"; then kill -TERM "$pid"; wait_dead "$pid"; fi
     fi
     while IFS='|' read -r pid pidfile marker launcher; do wait_dead "$pid"; done < "$txn/units"
+    signal_isolated freeze || return 1
     while IFS='|' read -r pid exe born; do kill -STOP "$pid"; done < "$txn/frozen"
     while IFS= read -r name; do set_service down "$name"; done < "$txn/services"
     echo radios > "$STATE/action-phase"

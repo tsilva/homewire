@@ -191,6 +191,57 @@ class LockdownTests(unittest.TestCase):
         self.assertIn('Wake-up requests never turn on printers or their supply outlets', instructions)
         self.assertIn('do not add separate printer power-on commands', instructions)
 
+    def test_wake_scope_and_owned_power_do_not_depend_on_media_power(self):
+        text = lockdown.instructions(
+            ('routine_list', 'routine_run', 'wake_list', 'wake_on_lan'), ('routine_run',),
+        )
+        self.assertIn('"Wake up the PC" is only a PC request', text)
+        self.assertIn('A bare "wake" follows the clear scope of the current conversation', text)
+        self.assertIn('ask whether they mean the household wake-up or a specific device', text)
+        self.assertIn('Wait for the answer before sending any control', text)
+        self.assertIn('use the configured wake_up routine once', text)
+        self.assertIn('Use computer_on/computer_off for the PC and tv_on/tv_off for the TV', text)
+        self.assertIn('Never bypass routine ownership with raw Wake-on-LAN', text)
+        self.assertIn('only for a matching, unowned target', text)
+        self.assertIn('A greeting alone is not an instruction to run a routine', text)
+        self.assertIn('Telegram may use these operator-granted controls: `homewire__routine_run`.', text)
+        self.assertNotIn('`homewire__media_power`', text)
+
+    def test_status_batch_requires_confirmed_entity_ids(self):
+        text = lockdown.instructions(('entity_list', 'entity_status'))
+        self.assertIn('use `homewire__entity_list` for the requested scope', text)
+        self.assertIn('there is no entity filter', text)
+        self.assertIn('Use the returned entity IDs exactly', text)
+        self.assertIn('Send only confirmed IDs in the `entities` array', text)
+        self.assertIn('An unconfigured ID rejects the entire batch', text)
+        self.assertIn('report any target still unresolved', text)
+
+    def test_partial_sleep_and_printer_replies_use_only_relevant_evidence(self):
+        text = lockdown.instructions(('routine_run', 'entity_status', 'switch_set'))
+        for guidance in (
+            'omit unrelated device states',
+            'Wait for tool results before claiming any action or reading',
+            'Distinguish fresh device readings, verified outlet relay state, and incomplete steps',
+            'An unavailable device or a null state is unknown',
+            'printer readiness requires a fresh printer reading',
+            'identify any unconfirmed ones',
+            'A later device reading does not verify an earlier outlet action',
+            'Inspect result.completed and every failed or skipped step',
+            'report that the guard blocked the PC step',
+            'Inspection does not clear the guard or permit another attempt',
+        ):
+            self.assertIn(guidance, text)
+
+    def test_preview_and_restricted_grants_do_not_offer_fallback_control(self):
+        text = lockdown.instructions(('routine_plan', 'wake_list', 'wake_on_lan'), ('wake_on_lan',))
+        self.assertIn('For previews, use `homewire__routine_plan`', text)
+        self.assertIn('Never execute a routine just to test or preview it', text)
+        self.assertIn('If the matching routine cannot run on this channel, report the blocker', text)
+        self.assertIn('Do not substitute a lower-level control', text)
+        self.assertIn('only for a matching, unowned target', text)
+        self.assertNotIn('`homewire__routine_run`', text)
+        self.assertNotIn('`homewire__entity_status`', text)
+
     def test_focus_and_power_outcomes_do_not_depend_on_ungranted_tools(self):
         instructions = lockdown.instructions(('entity_status', 'media_power'), ('media_power',))
         for phrase in ('does not change the active device',

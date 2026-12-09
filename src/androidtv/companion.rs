@@ -32,6 +32,8 @@ pub struct Config {
     pub connect: Option<SocketAddr>,
     #[serde(default)]
     pub readback: bool,
+    #[serde(default)]
+    pub wake_screen: bool,
 }
 
 #[cfg(test)]
@@ -157,6 +159,7 @@ mod tests {
                 timeout_seconds: 2,
                 connect: Some(address),
                 readback: false,
+                wake_screen: false,
             },
             worker,
         ))
@@ -356,6 +359,32 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn authenticated_wake_status_and_request_are_distinct() -> Result<()> {
+        let host = "192.0.2.40".parse()?;
+        let state = json!({"enabled":true,"interactive":false,"model":"Fixture TV",
+            "fingerprint":"verified-build","incremental":"revision"});
+        let (cfg, worker) = fixture(vec![Some(state.clone()), Some(json!({"accepted":true}))])?;
+        assert!(!cfg.wake_state(host, "Fixture TV")?);
+        cfg.wake_once(host)?;
+        assert_eq!(
+            finish(worker)?,
+            ["GET /v1/wake HTTP/1.1", "POST /v1/wake HTTP/1.1"]
+        );
+        let (cfg, worker) = fixture(vec![Some(state)])?;
+        assert!(cfg.wake_state(host, "Different TV").is_err());
+        assert_eq!(finish(worker)?, ["GET /v1/wake HTTP/1.1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn unacknowledged_companion_wake_sends_one_request() -> Result<()> {
+        let (cfg, worker) = fixture(vec![None])?;
+        assert!(cfg.wake_once("192.0.2.40".parse()?).is_err());
+        assert_eq!(finish(worker)?, ["POST /v1/wake HTTP/1.1"]);
+        Ok(())
+    }
+
+    #[test]
     fn malformed_config_and_out_of_range_are_rejected() -> Result<()> {
         let cfg = Config {
             port: 8766,
@@ -366,6 +395,7 @@ mod tests {
             timeout_seconds: 2,
             connect: None,
             readback: false,
+            wake_screen: false,
         };
         assert!(cfg.validate().is_err());
         assert!(cfg.set("192.0.2.40".parse()?, "Fixture TV", 101).is_err());
@@ -637,6 +667,45 @@ impl Config {
             model,
             Instant::now() + Duration::from_secs(self.timeout_seconds),
         )
+    }
+    pub(super) fn wake_state(&self, host: IpAddr, model: &str) -> Result<bool> {
+        let response = self.request_until(
+            host,
+            "/v1/wake",
+            None,
+            Instant::now() + Duration::from_secs(self.timeout_seconds),
+        )?;
+        if response["enabled"] != true
+            || response["model"] != model
+            || response["fingerprint"] != self.fingerprint
+            || response["incremental"] != self.incremental
+        {
+            return Err(error(
+                "TV companion standby wake is disabled or identity differs",
+            ));
+        }
+        response["interactive"]
+            .as_bool()
+            .ok_or_else(|| error("Expected live TV companion interactive state"))
+    }
+
+    pub(super) fn wake_once(&self, host: IpAddr) -> Result<()> {
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random)?;
+        let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let body = serde_json::to_vec(&json!({"request_id":id}))?;
+        let response = self.request_until(
+            host,
+            "/v1/wake",
+            Some(&body),
+            Instant::now() + Duration::from_secs(self.timeout_seconds),
+        )?;
+        if response["request_id"] != id || response["accepted"] != true {
+            return Err(error(
+                "TV companion wake was not acknowledged; never replay the request",
+            ));
+        }
+        Ok(())
     }
     pub(super) fn status_until(
         &self,

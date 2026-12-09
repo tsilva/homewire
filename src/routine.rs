@@ -30,6 +30,72 @@ fn configured(devices: &Devices, name: &str) -> bool {
         _ => false,
     }
 }
+/// Typed configuration closure, resolved before any routine takes an adapter
+/// or starts a parallel worker. Never interpret human-readable preview text.
+pub(crate) fn effects(
+    devices: &Devices,
+    name: &str,
+    pc: bool,
+    kitchen: bool,
+) -> Result<Vec<String>> {
+    if !configured(devices, name) {
+        return Err(error("Unknown configured routine"));
+    }
+    match name {
+        "leave_house" => {
+            return devices
+                .leave_house
+                .as_ref()
+                .ok_or_else(|| error("Missing routine"))?
+                .effects(devices, pc, kitchen);
+        }
+        "sleep" => {
+            return devices
+                .sleep_routine
+                .as_ref()
+                .ok_or_else(|| error("Missing routine"))?
+                .effects(devices, false, false);
+        }
+        "wake_up" => {
+            return devices
+                .wake_up
+                .as_ref()
+                .ok_or_else(|| error("Missing routine"))?
+                .effects(devices);
+        }
+        _ => (),
+    }
+    let owns = |device: crate::entity::Device| match name {
+        "computer_on" | "computer_off" => devices
+            .computer_routine
+            .as_ref()
+            .is_some_and(|r| r.owns_power(devices, device)),
+        "tv_on" | "tv_off" => {
+            devices.tv.as_ref().is_some_and(|r| r.owns_power(device))
+                || devices
+                    .tcl_routine
+                    .as_ref()
+                    .is_some_and(|r| r.owns_power(devices, device))
+        }
+        "meaco_day" | "meaco_night" | "meaco_off" => device.family == crate::device::Family::Meaco,
+        _ => false,
+    };
+    let mut effects = Vec::new();
+    devices.entities(&mut |entity| {
+        if owns(entity.device) {
+            effects.push(format!("entity:{}", entity.id()));
+        }
+    });
+    devices.wake_targets(&mut |target| {
+        if owns(target.device) {
+            effects.push(format!("wake:{}", target.id()));
+        }
+    });
+    if effects.is_empty() {
+        return Err(error("Routine has no declared resource closure"));
+    }
+    Ok(effects)
+}
 pub fn call(devices: &mut Devices, tool: &str, args: &Value) -> Result<Value> {
     if tool == "routine_list" {
         Input::Empty.validate(args)?;
@@ -40,7 +106,7 @@ pub fn call(devices: &mut Devices, tool: &str, args: &Value) -> Result<Value> {
             ("meaco_off", "Verified dehumidifier power off"),
             (
                 "wake_up",
-                "Explicit power-on list with protected excluded devices; TV/PC outlets first",
+                "Explicit startup list with protected excluded devices; optional verified dehumidifier day preset; TV/PC outlets first",
             ),
             (
                 "leave_house",

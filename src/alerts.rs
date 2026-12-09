@@ -414,7 +414,7 @@ fn fingerprint(channel: &Channel, alert: &Alert) -> String {
 }
 fn send(channel: &Channel, key: &str, alert: &Alert, timeout: Duration) -> Result<()> {
     if channel.delivery == Delivery::Telegram {
-        return send_telegram(channel, alert, timeout);
+        return send_telegram(channel, key, alert, timeout);
     }
     let mut payload = json!({"title":alert.title,"message":if alert.active {alert.message.as_str()} else {"clear_notification"},"data":{"tag":key,"alert_once":true}});
     if let Some(token) = &channel.push_token {
@@ -445,14 +445,19 @@ fn send(channel: &Channel, key: &str, alert: &Alert, timeout: Duration) -> Resul
     })?;
     Ok(())
 }
-fn telegram_payload(channel: &Channel, alert: &Alert) -> Value {
+fn telegram_payload(channel: &Channel, key: &str, alert: &Alert) -> Value {
     let text = if !alert.active {
+        let prefix = if key.starts_with("meaco.") {
+            "✅ "
+        } else {
+            ""
+        };
         format!(
-            "Resolved: {}\nThe reported device fault has cleared.",
+            "{prefix}Resolved: {}\nThe reported device fault has cleared.",
             alert.title
         )
     } else if alert.message == "tank_full" {
-        "Dehumidifier tank full\nPlease empty the water tank.".into()
+        "💧 Dehumidifier tank full\nPlease empty the water tank.".into()
     } else {
         format!("{}\n{}", alert.title, alert.message)
     };
@@ -465,7 +470,7 @@ fn telegram_accepted(body: &[u8]) -> bool {
             response["ok"] == true && response["result"]["message_id"].as_i64().is_some()
         })
 }
-fn send_telegram(channel: &Channel, alert: &Alert, timeout: Duration) -> Result<()> {
+fn send_telegram(channel: &Channel, key: &str, alert: &Alert, timeout: Duration) -> Result<()> {
     let failed = || {
         error(format!(
             "Notification delivery failed for {}; pending retry retained",
@@ -476,7 +481,7 @@ fn send_telegram(channel: &Channel, alert: &Alert, timeout: Duration) -> Result<
         &channel.url,
         "POST",
         &[("Content-Type", "application/json")],
-        &serde_json::to_vec(&telegram_payload(channel, alert))?,
+        &serde_json::to_vec(&telegram_payload(channel, key, alert))?,
         timeout,
     )
     .map_err(|_| failed())?;
@@ -539,19 +544,19 @@ mod telegram_tests {
     #[test]
     fn payload_is_plain_text_and_recovery_is_explicit() {
         let c = channel("https://api.telegram.org/bot123:synthetic/sendMessage");
+        let full = telegram_payload(&c, "meaco.meaco", &alert(true));
         assert_eq!(
-            telegram_payload(&c, &alert(true))["text"],
-            "Dehumidifier tank full\nPlease empty the water tank."
+            full["text"],
+            "💧 Dehumidifier tank full\nPlease empty the water tank."
+        );
+        assert_eq!(full["chat_id"], "-100123456789");
+        assert_eq!(
+            telegram_payload(&c, "meaco.meaco", &alert(false))["text"],
+            "✅ Resolved: Dehumidifier\nThe reported device fault has cleared."
         );
         assert_eq!(
-            telegram_payload(&c, &alert(true))["chat_id"],
-            "-100123456789"
-        );
-        assert!(
-            telegram_payload(&c, &alert(false))["text"]
-                .as_str()
-                .expect("text")
-                .starts_with("Resolved:")
+            telegram_payload(&c, "printer.example", &alert(false))["text"],
+            "Resolved: Dehumidifier\nThe reported device fault has cleared."
         );
         assert!(!c.accepts("schedule.meaco"));
         assert!(c.accepts("meaco.meaco"));

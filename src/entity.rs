@@ -176,7 +176,7 @@ impl<'a> Entity<'a> {
             .and_then(|s| s.strip_prefix('.'))
             .is_some_and(|s| s.strip_prefix(self.name) == Some(self.suffix))
     }
-    fn id(self) -> String {
+    pub(crate) fn id(self) -> String {
         format!("{}.{}{}", self.domain.as_str(), self.name, self.suffix)
     }
     fn describe(self, maintenance: bool) -> Value {
@@ -396,6 +396,13 @@ fn valid_discovery(args: &Value) -> bool {
     })
 }
 fn discover(devices: &Devices, args: &Value) -> Value {
+    discover_permitted(devices, args, |_| true)
+}
+pub(crate) fn discover_permitted(
+    devices: &Devices,
+    args: &Value,
+    permitted: impl Fn(&str) -> bool,
+) -> Value {
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
     let limit = args["limit"]
         .as_u64()
@@ -405,6 +412,7 @@ fn discover(devices: &Devices, args: &Value) -> Value {
     let mut bytes = 0;
     let mut full = false;
     devices.entities(&mut |entity| {
+        if !permitted(&entity.id()) { return; }
         if args["domain"].as_str().is_some_and(|s|s!=entity.domain.as_str())
             || args["device"].as_str().is_some_and(|s|s!=format!("{}.{}",entity.device.family.as_str(),entity.device_name.unwrap_or(entity.name))) { return; }
         if count >= offset && entities.len()<limit && !full {

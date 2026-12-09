@@ -1,5 +1,35 @@
 # Android deployment
 
+### Optional separated runtime
+
+The host composition's offline service-separation flow uses distinct enrolled
+administrator/runtime identities, immutable per-role executables and private
+CE/DE state. Its Homewire command retains the configured automation flags and
+adds the [required resource policy](services.md#delegated-resource-policy).
+Do not run a legacy helper that assumes runtime storage and the Termux prefix
+share an owner against that layout. The legacy direct-boot generator now drops
+UID before daemon launch and log I/O; its fixed privileged restart loop opens no
+service-owned logs. The root executable path must be explicit and trusted.
+This source change does not replace an installed boot wrapper.
+
+Stage and qualify a complete trusted bootstrap/asset path closure before UID
+cutover. Root must not execute a service-writable launcher or binary. Keep
+owner IPC private, preserve API/companion/agent grants, pairings, schedules and
+fault/attempt state, and qualify standalone dependencies, SELinux, capabilities,
+root denial, sleep/resume and independent SSH recovery in a supervised window.
+Source/tests alone do not establish device isolation or authorize activation.
+
+Ultrasleep staging derives its administrative UID/context from the Termux
+prefix, independently of Homewire storage. Optional `isolated_processes` records
+bind exact UID/executable/bootstrap/context/signal-helper tuples in the immutable
+release. The controller journals kernel start ticks, then invokes the trusted
+bootstrap to drop UID before a helper rechecks identity and sends STOP/CONT.
+Root never signals those service-owned PIDs. A failed delegated resume retains
+the recovery journal. Keep separated executables out of legacy freeze/unit
+lists and qualify quiescence, transient children, sleep/resume and recovery
+before enabling this profile. The host composition provides a deferred delta;
+it does not install or enable a schedule.
+
 [Reference index](reference.md) · [First use](../README.md)
 
 ## Android deployment
@@ -163,6 +193,11 @@ Use paginated discovery or targeted status queries for clients with output limit
 
 ## Battery guard
 
+For supervised cutoff, charger reconnect and reboot-recovery qualification, use
+[$homewire_qualify-battery-guard](../.agents/skills/homewire_qualify-battery-guard/SKILL.md).
+It supplies a read-only evidence/measurement helper, preservation checks and
+physical handoff guidance. Loading it does not authorize a charging action.
+
 For a rooted, continuously powered Android host, `scripts/android/battery_guard.py`
 installs a separate native guard through an existing managed SSH connection.
 It requires the kernel's writable
@@ -171,6 +206,12 @@ It requires the kernel's writable
 `status` attributes. This is an additional restriction on the charger; it never
 changes OEM thermal limits, current/voltage limits or battery protection settings.
 Unsupported hardware must not use this installer.
+
+Installation also requires an explicitly qualified battery current sensor and
+polarity, charge-counter sensor, and additional charger gates in the private
+profile. A switch readback can represent a software vote rather than the actual
+electrical state. Neither `input_suspend=1` nor `Not charging` alone proves that
+every charging path is off.
 
 The fixed conservative policy is:
 
@@ -181,7 +222,7 @@ The fixed conservative policy is:
 | Battery reaches 0°C or below | Pause charging until 5°C or above |
 | Missing/invalid sensor data, absent battery, unknown/non-Good health | Pause charging; require three good samples before resuming |
 | Battery reaches 50°C, voltage reaches 4.50 V, or a serious reported battery fault | Persist a lockout before disabling charging; manual inspection required |
-| Failed charging-switch verification | Keep attempting to inhibit charging; report a control fault; never enable during that worker run |
+| Failed switch verification or sustained measured charging while held | Persist a control lockout, keep attempting all charging restrictions; manual inspection required |
 | Battery below 15% | Queue a low-battery alert |
 
 These are software policy thresholds, not certified safe operating limits for an
@@ -202,6 +243,12 @@ Homewire, agent or Internet dependencies for the charging cutoff. Local state is
 bounded under root-only `/data/adb/homewire-battery`; critical lockouts survive
 worker restarts and reboots. Readback verifies the switch and later polls check
 that a held battery no longer reports `Charging` and its input has stayed suspended.
+Two successive held samples with charging current above 50 mA, or successive
+charge-counter increases above 1 mAh each, also trigger a durable control fault.
+A single gauge recalibration jump does not by itself trigger that trend check.
+Unavailable independent measurements prevent charging and latch a control fault
+after startup. The private profile must qualify the current polarity; it is
+never inferred from an arbitrary Android driver's sign convention.
 
 Magisk safe mode skips its boot-script dispatch, so an intact `service.d` file
 alone does not prove that the guard started. For an existing validated guard,
@@ -227,9 +274,55 @@ early-boot protection or qualify a connected-charger reboot from this repair.
 
 On startup the guard first asserts and verifies the cutoff again, because a reboot
 can reset the kernel switch while its durable ownership marker remains present.
-Some Android charger managers immediately undo `battery_charging_enabled` writes;
-this guard deliberately uses input suspend instead. Verify actual charging current
-with the intended charger connected before relying on a new installation.
+Additional configured gates are reasserted while held, alongside input suspend.
+On qualified Qualcomm kernels, optional `votable_cutoffs` protect boolean
+`CHG_DISABLE` and `PL_DISABLE` elections independently of the shared user vote.
+Some vendor charging managers cycle `battery_charging_enabled` during USB
+negotiation; that setter can clear the same `USER_VOTER` used by
+`charging_enabled`. Repeated ordinary writes alone cannot prevent this race.
+The guard sets only a force-disable value of 1 before activating the override,
+then verifies both fields. It never forces an enable result or changes voltage,
+current, temperature or other OEM safety thresholds. Removing a guard-owned
+override restores the normal OEM election and its other restrictions. Existing
+foreign disable overrides are preserved as an external hold; conflicting
+overrides fail explicitly. Debugfs availability and root access must be qualified
+on the actual kernel; the file mode alone does not describe its kernel operations.
+Control ownership is durable. Stops, worker restarts and retained lockouts keep
+the restrictions asserted. Gate reversals are checked before reassertion so that
+repairing a readback does not hide a failed cutoff.
+On normal resume, permit requests are issued while the independent clamps still
+hold, and then guard-owned clamps are released. An enabled readback is not required
+while clamped or when another OEM restriction remains; actual charging is verified
+separately through battery measurements. Inhibit writes retain strict readback
+verification. No OEM restriction is bypassed to make charging start.
+An auxiliary gate with a null release value is inhibited but never forcibly
+enabled on recovery; its vendor controller retains responsibility for starting
+it safely. OEM software can still interfere with gates. Verify actual battery
+current and charge trends across charger reconnection and every active charging
+path before relying on a new installation. An unplugged installation verifies
+the worker and gate readbacks, not connected-charger cutoff effectiveness.
+
+On qualified Motorola kernels, the optional `flash_charge_current_limit_ua`
+profile field restricts the vendor manager's
+`/sys/module/mmi_pl_chg_manager/parameters/param_flashc_cc_max_ua` parameter.
+It accepts 100000–2000000 microamps, treats zero as the vendor's uncapped default,
+and preserves any stricter positive cap. The guard applies it before permitting
+charging and while held, checks it even during charging, and latches a control
+fault if it is removed or raised. Stops leave the cap in place; the boot wrapper
+reapplies it after reboot. Missing or invalid readback prevents charging.
+Qualify the chosen value against that firmware's charging state machine and
+actual device-tree thresholds. A cap below its switch-to-primary threshold can
+prevent entry into the parallel fast-charge path. This parameter is a vendor
+software request, not an independently verified hardware current limit or a
+repair of the firmware. It does not relax OEM thermal/voltage protections, clear
+lockouts, establish battery health or prove charging behavior while unplugged.
+
+The first new critical fault preserves its measurements in `critical.json`;
+the first control fault uses `control.json` and `control-latched`. Status includes
+current, charge counter and battery health. Existing historical lockouts retain
+their original marker and may lack a critical snapshot; current measurements
+must not be presented as the original fault. These records are private runtime
+state. Never clear either lockout to silence warnings.
 
 Create an ignored, mode-600 profile containing references, never token values:
 
@@ -237,9 +330,24 @@ Create an ignored, mode-600 profile containing references, never token values:
 {
   "ssh": "android-host",
   "su": "/system/bin/su",
-  "prefix": "/data/data/com.termux/files/usr"
+  "prefix": "/data/data/com.termux/files/usr",
+  "current_path": "/sys/class/power_supply/qualified-gauge/current_now",
+  "charging_current_sign": -1,
+  "charge_counter_path": "/sys/class/power_supply/qualified-gauge/charge_counter",
+  "votable_cutoffs": ["CHG_DISABLE", "PL_DISABLE"],
+  "extra_controls": [
+    {"path": "/sys/class/power_supply/battery/charging_enabled", "inhibit": 0, "release": 1},
+    {"path": "/sys/class/power_supply/qualified-auxiliary/charging_enabled", "inhibit": 0, "release": null}
+  ]
 }
 ```
+
+The gauge/auxiliary names and polarity above are synthetic placeholders, not
+portable hardware defaults. At least one reversible additional gate is required;
+unsupported paths are an error. Upgrade older profiles explicitly before staging.
+Omit `votable_cutoffs` only when the selected hardware has independently qualified
+gates that do not require this kernel backend. Only the two boolean disable
+elections above are accepted; arbitrary debugfs writes are not supported.
 
 The existing Termux `clang` compiles the native sources as the app UID. Root
 installs a versioned copy, verifies hashes, and preserves previous boot wrappers
@@ -255,11 +363,13 @@ python3 scripts/android/battery_guard.py --profile .local/battery-guard.json rol
 ```
 
 `stop` stops the verified supervisor and leaves charging inhibited; its boot
-wrapper remains installed. Input suspend blocks the phone's use of USB input;
-the charger and cable remain electrically connected. No automatic command clears
+wrapper remains installed. Input suspend requests a restriction on USB input;
+the charger and cable remain electrically connected and electrical isolation is
+not established by its readback. No automatic command clears
 a critical lockout. After physical inspection
 and repair, an operator can stop the guard, review/remove its root-only `latched`
-marker, and restart the installed wrapper. Retain any intentional `external-hold`
+marker and any `control-latched` marker, and restart the installed wrapper.
+Preserve their fault snapshots. Retain any intentional `external-hold`
 unless its original owner authorizes release. Never restore charging solely to
 silence an alert.
 
@@ -282,7 +392,8 @@ Delivery starts disabled for each release. Approval is bound to that release's
 recipient and exact message files; staging a different recipient cannot redirect
 an active release's alerts. Persistent event/delivery records reconcile after
 restarts, failed sends remain pending, attempts are at most once per minute and
-active warnings repeat at most every 30 minutes per worker run. Telegram timeouts
+active warnings repeat at most every 30 minutes, including worker restarts,
+using the last successful delivery timestamp. Telegram timeouts
 can make delivery ambiguous, so duplicates remain possible. Recovery is sent only
 after a previously delivered warning clears. Delivery is best effort and requires
 network access and unlocked credential storage; airplane/deep-offline modes can
@@ -366,11 +477,15 @@ supplied audio and grants no microphone access. Add tools to API/agent scopes
 and, if desired, Telegram controls through an operator update. Disabled channels
 and unrelated denials remain unchanged.
 
-Generated instructions route TV power through `tv_on`/`tv_off` when discovery
-reports routine ownership; direct media power applies to unowned devices.
+Generated instructions route routine-owned PC and TV power through the matching
+named routines, including device-specific wake requests. A clear household wake
+uses `wake_up`. A bare wake request with no clear scope requires clarification
+before control. Direct media power applies to unowned devices.
 TCL outlet sequencing uses the unified `routines.tv` configuration.
 Generated instructions keep short follow-ups on the user's selected device,
-avoid unrelated tasks/discovery and report structured verification results.
+discover unknown IDs before batching status reads, and distinguish device readings
+from outlet state and incomplete steps. Inspection alone leaves an unresolved
+PC shutdown guard in place.
 They request screen confirmation for unverified shutdown, attribute observations
 to the user and retain the backend's separate status; the latest correction
 replaces earlier reports. Guard expiry never initiates a retry. A new attempt

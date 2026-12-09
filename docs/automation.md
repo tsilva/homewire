@@ -30,7 +30,7 @@ routines. Writes require `--allow-control`; read-only is the default.
 | `switch_set` | `{"entity":"switch.tv","power":false}` | Plugs + control flag; TV outlet requires maintenance |
 | `media_power` | `{"entity":"media_player.digi","power":true}` | Media + control flag; routine-owned power requires maintenance |
 | `wake_list` | `{}` | Configured Samsung or generic WoL targets; no network I/O |
-| `wake_on_lan` | `{"device":"wol.workstation"}` | Known wake targets + control flag; TV ownership requires maintenance |
+| `wake_on_lan` | `{"device":"wol.workstation"}` | Known wake targets + control flag. Use the matching routine for routine-owned PC or TV power. Direct wake requires maintenance for those targets. |
 | `remote_key` | `{"entity":"media_player.samsung","key":"hdmi"}` | Media + control flag |
 | `media_screen_status` | `{"entity":"media_player.tcl"}` | Screen-capable media; live accessibility/focus status |
 | `media_screenshot` | `{"entity":"media_player.tcl"}` | Screen-capable media; one inline MCP JPEG image |
@@ -92,6 +92,9 @@ even through aliases/child outlets, and retains TV/PC outlet-first sequencing.
 Printers and their supply switches stay outside the wake steps and belong in the
 explicit exclusions. Do not add separate printer or printer-outlet power-on
 commands to a wake-up request.
+An optional `meaco_day` child resumes dehumidification through the configured
+manual daytime preset with sleep disabled. It reads live state and skips matching
+settings, including after the scheduler has already applied the same preset.
 Report partial failures from `result.completed` and step errors without retrying.
 Agent instructions map a current wake-up request to this routine when configured;
 a greeting alone does not authorize controls. No morning schedule is added.

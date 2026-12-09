@@ -227,8 +227,47 @@ the option, stopping the connection, or an API-worker failure releases the lock.
 There is no periodic polling or additional worker. Boot startup uses the saved
 option when the connection itself is enabled.
 
-This does not enable Screenless mode, Assistant, microphone access, or a remote
-power API. The companion requests no microphone capture permission. Keep Android
+Android idle policy can still suppress a non-exempt app's wake locks and network
+access. If the connection disappears after idle despite the enabled service and
+saved standby option, inspect `dumpsys deviceidle whitelist` and `dumpsys power`.
+A reported acquired lock alone does not establish that Android honors it during
+idle. See [Android's Doze guidance](https://developer.android.com/training/monitoring-device-state/doze-standby).
+For an explicitly authorized standby-access repair, exempt only the companion:
+
+```sh
+adb -s TV_ADB_TARGET shell dumpsys deviceidle whitelist
+adb -s TV_ADB_TARGET shell dumpsys deviceidle whitelist +eu.tsilva.homewire.tv
+```
+
+Record the existing list first and verify that no other entries changed. The
+exemption persists across boots and can increase standby energy use; it does not
+grant microphone access or replace Network standby. If this operation added the
+entry, remove it with `whitelist -eu.tsilva.homewire.tv` when undoing that repair.
+If the companion remains reachable in idle but the already-paired Android TV
+Remote service times out, inspect that service's package/UID and exemption too.
+For installations using `com.google.android.tv.remote.service`, an authorized
+operator can add that one service with:
+
+```sh
+adb -s TV_ADB_TARGET shell dumpsys deviceidle whitelist +com.google.android.tv.remote.service
+```
+
+Verify the exact added entry and preserve every existing exemption. Undo only
+an entry added by this repair with
+`whitelist -com.google.android.tv.remote.service`; do not disable device idle
+globally or exempt unrelated apps to restore TV access.
+Validate the asleep display, companion and paired remote access after an idle
+interval longer than the observed outage, then verify normal TV routines. Do not
+infer reliable wake solely from the exemption or a successful foreground query.
+
+The companion can also wake the screen over its authenticated `/v1/wake` endpoint
+when the standby connection is enabled. Set `wake_screen: true` in the TCL
+companion configuration to use it through Homewire. The endpoint sends one
+absolute screen wake through Android and keeps its attempt in a separate replay
+journal. Homewire confirms power through the pinned Android TV Remote service.
+
+The standby connection preserves Network standby and existing Assistant and
+microphone settings. The companion requests no microphone capture permission. Keep Android
 microphone privacy enabled separately, and verify the selected paired remote
 wake key on the actual TV.
 
@@ -341,3 +380,7 @@ from the repository root for installation validation tests.
 Hardware validation must check pinned authentication, status, a deliberate
 absolute control with restoration, and state preservation after a signed update.
 Foreground service and boot behavior require checks on the actual firmware.
+
+## License
+
+[MIT License](../../LICENSE).
