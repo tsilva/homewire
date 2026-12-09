@@ -1,0 +1,4 @@
+interface:
+  display_name: "homewire: Homewire TCL Release"
+  short_description: "Build, deploy and verify TCL companion versions"
+  default_prompt: "Use $homewire_build-release to build and deploy the next TCL companion version."

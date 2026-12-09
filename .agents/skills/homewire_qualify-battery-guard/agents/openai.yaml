@@ -1,0 +1,4 @@
+interface:
+  display_name: "homewire: Qualify Android Battery Guard"
+  short_description: "Supervised cutoff and recovery checks with evidence"
+  default_prompt: "Use $homewire_qualify-battery-guard to qualify the installed Android battery guard within my authorized test scope."

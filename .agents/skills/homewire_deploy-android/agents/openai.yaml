@@ -1,0 +1,4 @@
+interface:
+  display_name: "homewire: Homewire Android Deployment"
+  short_description: "Versioned Android daemon deployment and verification"
+  default_prompt: "Use $homewire_deploy-android to deploy the requested Homewire Android daemon build and verify it with plans only."
