@@ -204,8 +204,8 @@ fn validate_settings(settings: &Settings, name: &str) -> Result<()> {
             && (!settings.optional_pc.is_empty() || !settings.optional_kitchen.is_empty())
         || all.clone().any(|step| match step {
             Step::Routine { name: child } => {
-                !matches!(child.as_str(), "tv_off" | "computer_off")
-                    && !(name == "sleep" && child == "meaco_night")
+                !(matches!(child.as_str(), "tv_off" | "computer_off")
+                    || name == "sleep" && child == "meaco_night")
             }
             Step::Outlet { entity } => entity.is_empty() || entity.len() > 96,
             Step::Light { entity } => entity.is_empty() || entity.len() > 96,

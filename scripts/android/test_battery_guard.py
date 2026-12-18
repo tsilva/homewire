@@ -31,7 +31,8 @@ class GuardTests(unittest.TestCase):
                 {'path': str(cls.sensors / 'pump'), 'inhibit': 0, 'release': None},
             ]}).decode())
         source = cls.directory / 'policy.c'
-        source.write_text('''#include <unistd.h>
+        source.write_text('''#define _GNU_SOURCE
+#include <unistd.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <string.h>
